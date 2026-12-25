@@ -49,6 +49,10 @@ const QUIT_ID: &str = "quit";
 const UPDATE_ID: &str = "update";
 const TRAY_ID: &str = "lilimit";
 const TOGGLE_SHORTCUT: &str = "CommandOrControl+Shift+L";
+/// Whether the system gave lilimit the shortcut. The menu names it only then.
+/// Kept here because asking the shortcut plugin from its own handler, which
+/// rebuilds the menu, would wait forever for a lock that the plugin holds.
+static HAS_TOGGLE_SHORTCUT: AtomicBool = AtomicBool::new(false);
 const SETTINGS_FILE: &str = "settings.json";
 const COLLECTED_USAGE_FILE: &str = "collected_snapshot.json";
 const COLLECTOR_STATE_FILE: &str = "collector_state.json";
@@ -3948,13 +3952,18 @@ fn build_tray_menu<R: Runtime>(
     if !usage.is_empty() {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
-    menu.append(&item(
+    menu.append(&MenuItem::with_id(
+        app,
         TOGGLE_WIDGET_ID,
         if is_visible {
             "Hide widget"
         } else {
             "Show widget"
         },
+        true,
+        HAS_TOGGLE_SHORTCUT
+            .load(Ordering::Relaxed)
+            .then_some(TOGGLE_SHORTCUT),
     )?)?;
     menu.append(&item(REFRESH_ID, "Refresh now")?)?;
     menu.append(&item(SETTINGS_ID, "Settings…")?)?;
@@ -4072,8 +4081,9 @@ fn main() {
             // Ubuntu GNOME Wayland may restrict global shortcuts at the
             // compositor level; X11 sessions are generally more predictable.
             // Another program may own the shortcut, which is no reason not to start.
-            if let Err(error) = app.global_shortcut().register(TOGGLE_SHORTCUT) {
-                eprintln!("lilimit could not register {TOGGLE_SHORTCUT}: {error}");
+            match app.global_shortcut().register(TOGGLE_SHORTCUT) {
+                Ok(()) => HAS_TOGGLE_SHORTCUT.store(true, Ordering::Relaxed),
+                Err(error) => eprintln!("lilimit could not register {TOGGLE_SHORTCUT}: {error}"),
             }
             app.manage(Arc::new(PendingWindowPosition::default()));
             let settings = read_widget_settings().unwrap_or_default();
