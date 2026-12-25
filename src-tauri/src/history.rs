@@ -458,7 +458,6 @@ impl HistoryStore {
         budget: Duration,
     ) -> ScanProgress {
         let since = window_start(today);
-        let deadline = Instant::now() + budget;
         let codex_files = codex_log_files(&roots.codex, since);
         let claude_files = claude_log_files(&roots.claude, since);
         self.forget_before(since, &codex_files, &claude_files);
@@ -492,26 +491,26 @@ impl HistoryStore {
         let threads = threads.clamp(1, jobs.len().max(1));
         // Taken from the end, so the most recently used file comes first.
         let queue = Mutex::new(jobs);
+        // Finding the files may take longer than the whole budget, so only the
+        // reading counts. Every worker reads at least one block, which makes
+        // each pass bring the scan closer to its end.
+        let deadline = Instant::now() + budget;
         let (sender, results) = mpsc::channel();
         thread::scope(|scope| {
             for _ in 0..threads {
                 let sender = sender.clone();
                 let queue = &queue;
-                scope.spawn(move || {
-                    while Instant::now() < deadline {
-                        let job = queue
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .pop();
-                        let Some((file, job)) = job else {
-                            break;
-                        };
-                        if sender
-                            .send((file.key, job.run(file, since, deadline)))
-                            .is_err()
-                        {
-                            break;
-                        }
+                scope.spawn(move || loop {
+                    let job = queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pop();
+                    let Some((file, job)) = job else {
+                        break;
+                    };
+                    let result = job.run(file, since, deadline);
+                    if sender.send((file.key, result)).is_err() || Instant::now() >= deadline {
+                        break;
                     }
                 });
             }
@@ -1842,11 +1841,12 @@ mod tests {
             );
         }
         let mut store = dir.store();
-        let progress = store.scan(&dir.roots(), today(), 1, Duration::ZERO);
-        assert!(!progress.complete);
-        assert_eq!(claude_tokens(&store), 0);
-        dir.scan(&mut store);
-        assert_eq!(claude_tokens(&store), 40);
+        // Even without any time left, each pass reads something.
+        for tokens in [10, 20, 30, 40] {
+            let progress = store.scan(&dir.roots(), today(), 1, Duration::ZERO);
+            assert_eq!(claude_tokens(&store), tokens);
+            assert_eq!(progress.complete, tokens == 40);
+        }
     }
 
     #[test]

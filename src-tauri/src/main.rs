@@ -2129,6 +2129,20 @@ async fn collect_codex_provider(
     }
 }
 
+/// Whether a window has reset after the numbers were read, which makes even a
+/// recent reading wrong.
+fn has_reset_since_reading(provider: &ProviderUsage, now: DateTime<Utc>) -> bool {
+    let read_at = provider
+        .updated_at
+        .as_deref()
+        .and_then(parse_rfc3339_datetime);
+    provider
+        .usage_rows
+        .iter()
+        .filter_map(|row| row.resets_at)
+        .any(|resets_at| resets_at <= now && read_at.is_none_or(|read_at| resets_at > read_at))
+}
+
 async fn collect_claude_provider(
     client: &reqwest::Client,
     keychain_access: KeychainAccess,
@@ -2145,7 +2159,7 @@ async fn collect_claude_provider(
                     CLAUDE_REFRESH_INTERVAL.saturating_sub(COLLECTION_FRESHNESS_TOLERANCE),
                 )
             });
-            if is_recent && !provider.stale {
+            if is_recent && !provider.stale && !has_reset_since_reading(provider, Utc::now()) {
                 return ProviderCollectionResult::Provider(provider.clone());
             }
         }
@@ -4022,6 +4036,34 @@ mod tests {
             parse_provider_cli_status(LoginProvider::Claude, &signed_out),
             (false, None)
         );
+    }
+
+    #[test]
+    fn a_reset_outdates_a_recent_reading() {
+        let read_at = now();
+        let provider = ProviderUsage::read(
+            "Claude",
+            vec![UsageRow::new(
+                "session",
+                "Session",
+                100.0,
+                Some(300.0),
+                Some(read_at + chrono::Duration::minutes(1)),
+                read_at,
+            )],
+            read_at,
+        );
+        let after = |seconds| read_at + chrono::Duration::seconds(seconds);
+        assert!(!has_reset_since_reading(&provider, after(59)));
+        assert!(has_reset_since_reading(&provider, after(120)));
+
+        // The server may still report a window that has already ended. That
+        // must not turn every refresh into a request.
+        let late = ProviderUsage {
+            updated_at: Some(after(90).to_rfc3339()),
+            ..provider
+        };
+        assert!(!has_reset_since_reading(&late, after(120)));
     }
 
     #[test]
