@@ -135,7 +135,11 @@ pub async fn check(app: &AppHandle) -> UpdateStatus {
             }
             Err(error) => {
                 eprintln!("lilimit could not look for updates: {error}");
-                status.error = Some("GitHub could not be asked for a newer version.".to_string());
+                // A version that was found before can still be installed.
+                if status.version.is_none() {
+                    status.error =
+                        Some("GitHub could not be asked for a newer version.".to_string());
+                }
             }
         }
     })

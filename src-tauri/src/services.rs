@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::quota::UsageRow;
 
-const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const LAST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 

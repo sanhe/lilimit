@@ -18,7 +18,7 @@ import type {
   UsageSnapshot,
   WidgetSettings,
 } from "./types.ts";
-import { chartDays, seriesOf } from "./usage.ts";
+import { chartDays, chosenProviders, seriesOf } from "./usage.ts";
 import { dayReadout, renderWidget, type Readout } from "./widget-view.ts";
 
 const TICK_MS = 30_000;
@@ -126,7 +126,7 @@ function render(): void {
 function widgetState() {
   return {
     settings,
-    snapshot,
+    snapshot: snapshot && { ...snapshot, providers: chosenProviders(snapshot, settings) },
     update,
     tab,
     period,
@@ -255,9 +255,7 @@ async function refresh(): Promise<void> {
 function receive(next: UsageSnapshot): void {
   if (snapshot === null || next.revision >= snapshot.revision) {
     snapshot = next;
-    if (!tabs().includes(tab)) {
-      tab = "overview";
-    }
+    keepTabValid();
     render();
   }
 }
@@ -339,7 +337,13 @@ function changeScale(direction: number): void {
 }
 
 function tabs(): Tab[] {
-  return ["overview", ...(snapshot?.providers ?? []).map((provider) => provider.name)];
+  return ["overview", ...chosenProviders(snapshot, settings).map((provider) => provider.name)];
+}
+
+function keepTabValid(): void {
+  if (!tabs().includes(tab)) {
+    tab = "overview";
+  }
 }
 
 function selectTab(next: Tab): void {
@@ -503,6 +507,7 @@ async function start(): Promise<void> {
   // Listen first, so that nothing sent while the page loads is missed.
   await listen<WidgetSettings>("settings-changed", (event) => {
     settings = event.payload;
+    keepTabValid();
     render();
     // More services make the mini view taller.
     void loadBounds();

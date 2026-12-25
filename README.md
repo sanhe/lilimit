@@ -48,7 +48,7 @@ Copilot shows premium requests, chat, and completions, as far as your plan limit
 
 - OpenAI and Anthropic, for the limits of the accounts you are signed in to
 - GitHub and Google, through `gh` and `agy`, only if you turn these services on
-- GitHub, once a day, to look for a newer lilimit, unless you turn that off. Builds without an update key never do this.
+- GitHub, after the start and then once a day, to look for a newer lilimit, unless you turn that off. Builds without an update key never do this.
 
 ## Data file
 

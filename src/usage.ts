@@ -91,6 +91,17 @@ export function headlineRow(provider: ProviderUsage): UsageRow | null {
   return rows.find((row) => row.id === provider.headlineId) ?? rows[0] ?? null;
 }
 
+/** Without the services that were just turned off. The next reading omits them. */
+export function chosenProviders(
+  snapshot: UsageSnapshot | null,
+  settings: WidgetSettings,
+): ProviderUsage[] {
+  return (snapshot?.providers ?? []).filter(
+    ({ name }) =>
+      (name !== "Copilot" || settings.copilot) && (name !== "Antigravity" || settings.antigravity),
+  );
+}
+
 /**
  * The other window that limits the whole account, if there is one. Where no
  * window does, the fullest of the rest.
