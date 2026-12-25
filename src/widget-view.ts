@@ -183,7 +183,11 @@ function renderMini(state: WidgetState): Html {
   const providers = state.snapshot?.providers ?? [];
   return html`<main class="mini">
     ${providers.map((provider) => renderGauge(provider, state))}
-    <p class="mini-age quiet">${state.isRefreshing ? "Refreshing" : formatUpdated(state.snapshot?.updatedAt ?? null, state.now)}</p>
+    ${
+      state.problem !== null
+        ? html`<p class="mini-age is-warning" role="alert" title="${state.problem}">${state.problem}</p>`
+        : html`<p class="mini-age quiet">${state.isRefreshing ? "Refreshing" : formatUpdated(state.snapshot?.updatedAt ?? null, state.now)}</p>`
+    }
     ${renderControls(state)}
   </main>`;
 }

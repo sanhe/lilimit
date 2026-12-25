@@ -125,7 +125,7 @@ jobs:
   # never compile on the Linux job, so build and test them here too.
   cargo-macos:
     name: cargo (macos)
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       CARGO_TERM_COLOR: always
     steps:

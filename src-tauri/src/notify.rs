@@ -8,6 +8,8 @@ use serde::Serialize;
 pub enum AlertPermission {
     Granted,
     /// Turned off for lilimit in the system settings.
+    /// Only macOS asks the user.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Denied,
     /// This system or build cannot show notifications.
     Unavailable,

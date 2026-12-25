@@ -272,8 +272,13 @@ small {
 
 .mini-age {
   position: absolute;
+  right: 122px;
   bottom: 9px;
   left: 14px;
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .gauge {
