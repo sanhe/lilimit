@@ -15,7 +15,6 @@ jobs:
     name: universal macOS package
     runs-on: macos-15
     env:
-      APPLE_SIGNING_IDENTITY: "-"
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout
@@ -57,20 +56,88 @@ jobs:
           is_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)
           test "$is_draft" = "true"
 
+      # With the Apple secrets the app is signed with a Developer ID certificate
+      # and notarized. Without them it is signed ad hoc. The build must not see
+      # empty variables, so they are set only here.
+      - name: Prepare Apple signing
+        id: apple
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -z "$CERTIFICATE$CERTIFICATE_PASSWORD$API_ISSUER$API_KEY$API_KEY_P8" ]; then
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          for name in CERTIFICATE CERTIFICATE_PASSWORD API_ISSUER API_KEY API_KEY_P8; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The secret APPLE_$name is missing."
+              exit 1
+            fi
+          done
+          key_path="$RUNNER_TEMP/apple-api-key.p8"
+          (umask 077 && printf '%s\n' "$API_KEY_P8" > "$key_path")
+          certificate=$(printf '%s' "$CERTIFICATE" | tr -d '[:space:]')
+          echo "::add-mask::$certificate"
+          {
+            echo "APPLE_CERTIFICATE=$certificate"
+            echo "APPLE_CERTIFICATE_PASSWORD=$CERTIFICATE_PASSWORD"
+            echo "APPLE_API_ISSUER=$API_ISSUER"
+            echo "APPLE_API_KEY=$API_KEY"
+            echo "APPLE_API_KEY_PATH=$key_path"
+          } >> "$GITHUB_ENV"
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
+
+      # Installed copies accept an update only if it is signed with the key whose
+      # public half is in tauri.conf.json. Without that key, releases are built
+      # without updates. An update replaces the whole app, so "app" is kept then.
+      - name: Choose the build arguments
+        id: build
+        run: |
+          args="--target universal-apple-darwin --bundles dmg"
+          if [ -n "$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json)" ]; then
+            args="$args,app --config src-tauri/updates.conf.json"
+          fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
       - name: Build and upload universal macOS DMG
         uses: tauri-apps/tauri-action@v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: --target universal-apple-darwin --bundles dmg
+          args: ${{ steps.build.outputs.args }}
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'lilimit-v__VERSION__' }}
           releaseName: lilimit v__VERSION__
           releaseBody: |
             Desktop packages for lilimit.
 
-            The macOS DMG is universal for Apple Silicon and Intel. It is ad-hoc signed and not notarized.
+            The macOS DMG is universal for Apple Silicon and Intel.
           releaseDraft: true
           prerelease: false
+
+      - name: Check the app in the DMG
+        env:
+          NOTARIZED: ${{ steps.apple.outputs.notarized }}
+        run: |
+          volume="$RUNNER_TEMP/lilimit-dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$volume" \
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          codesign --verify --deep --strict "$volume/lilimit.app"
+          if [ "$NOTARIZED" = "true" ]; then
+            xcrun stapler validate "$volume/lilimit.app"
+            spctl --assess --type execute --verbose "$volume/lilimit.app"
+          fi
+          hdiutil detach "$volume"
+
+      - name: Remove the Apple API key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/apple-api-key.p8"
 
       - name: Upload macOS workflow artifact
         uses: actions/upload-artifact@v7
