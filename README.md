@@ -280,7 +280,7 @@ This needs a paid Apple Developer account. Export a **Developer ID Application**
 
 - The window is frameless, non-resizable, and always on top where the OS/window manager supports it.
 - The menu bar or tray item shows compact bars or text like `Codex 71%  Claude 42%`. Its menu lists the current limits and can show or hide the widget, refresh, open settings, or quit.
-- Press `Cmd+Shift+L` on macOS or `Ctrl+Shift+L` on Linux to show or hide the widget. In the widget, the number keys switch tabs, `Cmd/Ctrl+R` refreshes, and `Cmd/Ctrl+,` opens settings.
+- Press `Cmd+Shift+L` on macOS or `Ctrl+Shift+L` on Linux to show or hide the widget. The menu names this shortcut beside **Hide widget**. In the widget, the number keys switch tabs, `Cmd/Ctrl+R` refreshes, and `Cmd/Ctrl+,` opens settings.
 - Codex usage is read from ChatGPT OAuth or personal-access-token credentials in `~/.codex/auth.json` and fetched from the ChatGPT usage endpoint. API-key-only Codex auth cannot read these usage stats.
 - Claude usage is read from the active profile's `.credentials.json` and fetched from Anthropic's OAuth usage endpoint. On macOS, optional Keychain access can read Claude Code's credential item when explicitly enabled. Claude Code owns these credentials, so lilimit does not refresh expired Claude OAuth tokens directly; use the settings sign-in action or run `claude auth login --claudeai` to re-authenticate. Claude refreshes are rate-limited to 5 minutes, and Anthropic `429` responses use exponential backoff while keeping the last successful Claude data visible as stale.
 - Browser cookie import and Chrome Keychain cookie decryption are intentionally not implemented; lilimit uses local CLI OAuth credentials instead.

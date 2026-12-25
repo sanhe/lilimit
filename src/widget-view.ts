@@ -6,6 +6,7 @@ import {
   formatReset,
   formatTokens,
   formatUpdated,
+  toggleShortcut,
 } from "./format.ts";
 import { html, type Html } from "./html.ts";
 import * as icons from "./icons.ts";
@@ -80,7 +81,7 @@ function renderControls(state: WidgetState): Html {
     <button type="button" class="icon${state.isRefreshing && " is-spinning"}" data-action="refresh" title="${refresh}" aria-label="${refresh}">${icons.REFRESH}</button>
     <button type="button" class="icon" data-action="toggle-size" title="${resize}" aria-label="${resize}">${isFull ? icons.COLLAPSE : icons.EXPAND}</button>
     <button type="button" class="icon" data-action="open-settings" title="Settings" aria-label="Settings">${icons.SETTINGS}</button>
-    <button type="button" class="icon" data-action="hide" title="Hide widget" aria-label="Hide widget">${icons.CLOSE}</button>
+    <button type="button" class="icon" data-action="hide" title="Hide widget (${toggleShortcut(state.isMac)})" aria-label="Hide widget">${icons.HIDE}</button>
   </div>`;
 }
 
