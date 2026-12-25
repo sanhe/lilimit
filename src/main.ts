@@ -7,22 +7,22 @@ import { bindResizeGrip } from "./resize-grip.ts";
 import { renderSettings, type SettingsState } from "./settings-view.ts";
 import "./styles.css";
 import type {
+  AccountName,
   AlertPermission,
   PeriodName,
   ProviderAuthStatus,
   ProviderLoginResponse,
-  ProviderName,
   ScaleBounds,
   Tab,
+  UpdateStatus,
   UsageSnapshot,
   WidgetSettings,
 } from "./types.ts";
-import { chartDays, PROVIDERS, seriesOf } from "./usage.ts";
+import { chartDays, chosenProviders, seriesOf } from "./usage.ts";
 import { dayReadout, renderWidget, type Readout } from "./widget-view.ts";
 
 const TICK_MS = 30_000;
 const SCALE_STEP = 0.05;
-const TABS: readonly Tab[] = ["overview", ...PROVIDERS];
 
 const root = document.querySelector<HTMLDivElement>("#app");
 if (!root) {
@@ -41,6 +41,9 @@ let settings: WidgetSettings = {
   lowPowerMode: "off",
   hideClaudeRoutines: false,
   hideEmail: false,
+  copilot: false,
+  antigravity: false,
+  checkUpdates: true,
   alerts: false,
   quotaDisplay: "left",
   resetDisplay: "countdown",
@@ -55,11 +58,12 @@ let bounds: ScaleBounds = {
 };
 let snapshot: UsageSnapshot | null = null;
 let accounts: ProviderAuthStatus[] | null = null;
-let signingIn: ProviderName | null = null;
+let signingIn: AccountName | null = null;
 let accountNote: string | null = null;
 let alertNote: string | null = null;
 let problem: string | null = null;
 let version = "";
+let update: UpdateStatus | null = null;
 let tab: Tab = "overview";
 let period: PeriodName = "week";
 let isRefreshing = false;
@@ -122,7 +126,8 @@ function render(): void {
 function widgetState() {
   return {
     settings,
-    snapshot,
+    snapshot: snapshot && { ...snapshot, providers: chosenProviders(snapshot, settings) },
+    update,
     tab,
     period,
     now: Date.now(),
@@ -139,6 +144,7 @@ function settingsState(): SettingsState {
     minScale: bounds.minScale,
     maxScale: bounds.maxScale,
     version,
+    update,
     isMac,
     accounts,
     signingIn,
@@ -249,11 +255,12 @@ async function refresh(): Promise<void> {
 function receive(next: UsageSnapshot): void {
   if (snapshot === null || next.revision >= snapshot.revision) {
     snapshot = next;
+    keepTabValid();
     render();
   }
 }
 
-async function signIn(provider: ProviderName): Promise<void> {
+async function signIn(provider: AccountName): Promise<void> {
   if (signingIn !== null) {
     return;
   }
@@ -329,6 +336,16 @@ function changeScale(direction: number): void {
   void saveSettings({ scale: Math.round(scale * 100) / 100 });
 }
 
+function tabs(): Tab[] {
+  return ["overview", ...chosenProviders(snapshot, settings).map((provider) => provider.name)];
+}
+
+function keepTabValid(): void {
+  if (!tabs().includes(tab)) {
+    tab = "overview";
+  }
+}
+
 function selectTab(next: Tab): void {
   if (settings.displayMode === "full" && snapshot?.status === "ready") {
     tab = next;
@@ -372,7 +389,7 @@ function act(action: string, key: string | undefined, value: string): void {
       render();
       break;
     case "sign-in":
-      void signIn(value as ProviderName);
+      void signIn(value as AccountName);
       break;
     case "allow-keychain":
       void saveSettings({ keychainAccess: "allow" }).then(refresh);
@@ -382,6 +399,15 @@ function act(action: string, key: string | undefined, value: string): void {
       void call("open_provider_page", { provider: provider?.toLowerCase(), page });
       break;
     }
+    case "check-update":
+      void call("check_for_update");
+      break;
+    case "install-update":
+      void call("install_update");
+      break;
+    case "open-releases":
+      void call("open_release_page");
+      break;
     case "set":
       void saveSettings({ [key ?? ""]: value });
       break;
@@ -394,7 +420,13 @@ function act(action: string, key: string | undefined, value: string): void {
       } else if (value === "keychainAccess") {
         const keychainAccess = settings.keychainAccess === "allow" ? "off" : "allow";
         void saveSettings({ keychainAccess });
-      } else if (value === "hideEmail" || value === "hideClaudeRoutines") {
+      } else if (
+        value === "hideEmail" ||
+        value === "hideClaudeRoutines" ||
+        value === "copilot" ||
+        value === "antigravity" ||
+        value === "checkUpdates"
+      ) {
         void saveSettings({ [value]: !settings[value] });
       }
       break;
@@ -432,10 +464,11 @@ function onKeydown(event: KeyboardEvent): void {
     moveChartDay(step);
   } else if (step !== 0 && target.matches('[role="tab"]')) {
     event.preventDefault();
-    selectTab(TABS[(TABS.indexOf(tab) + step + TABS.length) % TABS.length] ?? tab);
+    const all = tabs();
+    selectTab(all[(all.indexOf(tab) + step + all.length) % all.length] ?? tab);
     app.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
   } else if (!isSettingsWindow) {
-    const chosen = TABS[Number(event.key) - 1];
+    const chosen = tabs()[Number(event.key) - 1];
     if (chosen !== undefined) {
       selectTab(chosen);
     }
@@ -465,15 +498,27 @@ function bindInput(): void {
 // Start
 // ---------------------------------------------------------------------------
 
+async function loadBounds(): Promise<void> {
+  bounds = await invoke<ScaleBounds>("get_scale_bounds");
+}
+
 async function start(): Promise<void> {
   bindInput();
   // Listen first, so that nothing sent while the page loads is missed.
   await listen<WidgetSettings>("settings-changed", (event) => {
     settings = event.payload;
+    keepTabValid();
+    render();
+    // More services make the mini view taller.
+    void loadBounds();
+  });
+  await listen<UpdateStatus>("update-changed", (event) => {
+    update = event.payload;
     render();
   });
   settings = await invoke<WidgetSettings>("get_widget_settings");
-  bounds = await invoke<ScaleBounds>("get_scale_bounds");
+  update = await invoke<UpdateStatus>("get_update_status");
+  await loadBounds();
   render();
 
   if (isSettingsWindow) {

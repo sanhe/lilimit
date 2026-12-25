@@ -1,17 +1,18 @@
 import { html, type Html } from "./html.ts";
 import * as icons from "./icons.ts";
-import type { ProviderAuthStatus, ProviderName, WidgetSettings } from "./types.ts";
-import { PROVIDERS } from "./usage.ts";
+import type { AccountName, ProviderAuthStatus, UpdateStatus, WidgetSettings } from "./types.ts";
+import { ACCOUNTS } from "./usage.ts";
 
 export type SettingsState = {
   settings: WidgetSettings;
   minScale: number;
   maxScale: number;
   version: string;
+  update: UpdateStatus | null;
   isMac: boolean;
   /** `null` until the command-line tools have answered. */
   accounts: ProviderAuthStatus[] | null;
-  signingIn: ProviderName | null;
+  signingIn: AccountName | null;
   accountNote: string | null;
   alertNote: string | null;
   problem: string | null;
@@ -36,7 +37,7 @@ function choiceRow<Key extends keyof WidgetSettings>(
 }
 
 function switchRow(
-  key: "alerts" | "hideEmail" | "hideClaudeRoutines" | "keychainAccess",
+  key: "alerts" | "hideEmail" | "hideClaudeRoutines" | "keychainAccess" | "copilot" | "antigravity" | "checkUpdates",
   label: string,
   isOn: boolean,
   note?: string | null,
@@ -47,7 +48,7 @@ function switchRow(
   </div>`;
 }
 
-function accountRow(name: ProviderName, state: SettingsState): Html {
+function accountRow(name: AccountName, state: SettingsState): Html {
   const account = state.accounts?.find((status) => status.provider === name);
   const isMissing = account !== undefined && !account.cliAvailable;
   const details = [
@@ -76,10 +77,42 @@ function scaleRow(state: SettingsState): Html {
   </div>`;
 }
 
+function updateNote({ phase, version, isChecked, error }: UpdateStatus): string {
+  if (phase !== "idle") {
+    return phase === "checking" ? "Looking for a newer version" : `Installing ${version ?? "the update"}`;
+  }
+  if (error !== null) {
+    return error;
+  }
+  return version !== null ? `${version} is available` : isChecked ? "Up to date" : "";
+}
+
+function versionRow(state: SettingsState): Html {
+  const { update, version } = state;
+  if (update === null || !update.isSupported) {
+    return html`<p class="quiet">Version ${version}</p>`;
+  }
+  const note = updateNote(update);
+  // What lilimit cannot install itself can still be downloaded.
+  const [action, label] =
+    update.version === null
+      ? ["check-update", "Check now"]
+      : update.error === null && update.canInstall
+        ? ["install-update", "Install and restart"]
+        : ["open-releases", "Download it"];
+  return html`${switchRow("checkUpdates", "Look for updates", state.settings.checkUpdates, "Once a day, on GitHub. You decide when to install.")}
+  <div class="setting">
+    <span>Version ${version}${note !== "" && html`<small role="status">${note}</small>`}</span>
+    <button type="button" class="button" data-action="${action}"${update.phase !== "idle" && html` disabled`}>${label}</button>
+  </div>`;
+}
+
 export function renderSettings(state: SettingsState): Html {
   const { settings, isMac } = state;
   const tray = isMac ? "Menu bar" : "Tray";
   const modifier = isMac ? "⌘" : "Ctrl+";
+  const tabCount = 1 + ACCOUNTS.length + Number(settings.copilot) + Number(settings.antigravity);
+  const tabKeys = Array.from({ length: tabCount }, (_, index) => index + 1).join(" ");
   return html`<main class="settings">
     <header class="bar">
       <h1>Settings</h1>
@@ -91,7 +124,7 @@ export function renderSettings(state: SettingsState): Html {
       ${state.problem !== null && html`<p class="notice" role="alert">${state.problem}</p>`}
       <section class="block">
         <h2>Accounts</h2>
-        ${PROVIDERS.map((name) => accountRow(name, state))}
+        ${ACCOUNTS.map((name) => accountRow(name, state))}
         ${state.accountNote !== null && html`<p class="notice" role="status">${state.accountNote}</p>`}
         ${
           isMac &&
@@ -102,6 +135,11 @@ export function renderSettings(state: SettingsState): Html {
             "Claude Code stores it there. lilimit only reads it.",
           )
         }
+      </section>
+      <section class="block">
+        <h2>More services</h2>
+        ${switchRow("copilot", "GitHub Copilot", settings.copilot, "Asks the GitHub CLI, gh. Sign in there first.")}
+        ${switchRow("antigravity", "Antigravity", settings.antigravity, "Asks the Antigravity CLI, agy. Sign in there first.")}
       </section>
       <section class="block">
         <h2>Widget</h2>
@@ -150,9 +188,11 @@ export function renderSettings(state: SettingsState): Html {
       </section>
       <section class="block quiet">
         <p class="split"><span>Show or hide the widget</span><kbd>${isMac ? "⇧⌘L" : "Ctrl+Shift+L"}</kbd></p>
-        <p class="split"><span>Switch views in the full widget</span><kbd>1 2 3</kbd></p>
+        <p class="split"><span>Switch views in the full widget</span><kbd>${tabKeys}</kbd></p>
         <p class="split"><span>Refresh, settings</span><kbd>${modifier}R ${modifier},</kbd></p>
-        <p>Version ${state.version}</p>
+      </section>
+      <section class="block">
+        ${versionRow(state)}
       </section>
     </div>
   </main>`;

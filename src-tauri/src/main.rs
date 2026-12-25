@@ -3,6 +3,8 @@ mod history;
 mod notify;
 mod pricing;
 mod quota;
+mod services;
+mod updates;
 
 use std::{
     collections::HashSet,
@@ -36,12 +38,15 @@ use alerts::AlertState;
 use history::{HistoryRoots, HistoryStore, ProviderHistory};
 use notify::AlertPermission;
 use quota::{countdown, headline, SavedResets, UsageRow};
+use services::{Service, ServiceError};
+use updates::UpdateStatus;
 
 const TOGGLE_WIDGET_ID: &str = "toggle_widget";
 const SHOW_WIDGET_ID: &str = "show_widget";
 const REFRESH_ID: &str = "refresh";
 const SETTINGS_ID: &str = "settings";
 const QUIT_ID: &str = "quit";
+const UPDATE_ID: &str = "update";
 const TRAY_ID: &str = "lilimit";
 const TOGGLE_SHORTCUT: &str = "CommandOrControl+Shift+L";
 const SETTINGS_FILE: &str = "settings.json";
@@ -50,6 +55,8 @@ const COLLECTOR_STATE_FILE: &str = "collector_state.json";
 const HISTORY_DIR: &str = "history";
 const SIMPLE_WIDTH: f64 = 280.0;
 const SIMPLE_HEIGHT: f64 = 140.0;
+/// What a second row of providers adds to the mini view.
+const SIMPLE_ROW_HEIGHT: f64 = 100.0;
 const FULL_WIDTH: f64 = 360.0;
 const FULL_HEIGHT: f64 = 600.0;
 #[cfg(target_os = "macos")]
@@ -184,6 +191,10 @@ enum ResetDisplay {
     Clock,
 }
 
+fn default_check_updates() -> bool {
+    true
+}
+
 fn default_scale() -> f64 {
     DEFAULT_SCALE
 }
@@ -210,8 +221,16 @@ struct WidgetSettings {
     hide_claude_routines: bool,
     #[serde(default)]
     hide_email: bool,
+    /// Whether to show the limits of these services as well.
+    #[serde(default)]
+    copilot: bool,
+    #[serde(default)]
+    antigravity: bool,
     #[serde(default)]
     alerts: bool,
+    /// Whether to look for newer versions of lilimit.
+    #[serde(default = "default_check_updates")]
+    check_updates: bool,
     #[serde(default)]
     quota_display: QuotaDisplay,
     #[serde(default)]
@@ -236,13 +255,28 @@ impl Default for WidgetSettings {
             low_power_mode: LowPowerMode::Off,
             hide_claude_routines: false,
             hide_email: false,
+            copilot: false,
+            antigravity: false,
             alerts: false,
+            check_updates: default_check_updates(),
             quota_display: QuotaDisplay::Left,
             reset_display: ResetDisplay::Countdown,
             toolbar_display: ToolbarDisplay::Bars,
             scale: DEFAULT_SCALE,
             window_position: None,
         }
+    }
+}
+
+impl WidgetSettings {
+    fn services(&self) -> Vec<Service> {
+        [
+            (self.copilot, Service::Copilot),
+            (self.antigravity, Service::Antigravity),
+        ]
+        .into_iter()
+        .filter_map(|(is_on, service)| is_on.then_some(service))
+        .collect()
     }
 }
 
@@ -360,6 +394,35 @@ enum ProviderPage {
     Status,
 }
 
+/// Everything that has pages of its own to open.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum PageOwner {
+    Codex,
+    Claude,
+    Copilot,
+    Antigravity,
+}
+
+impl PageOwner {
+    fn page_url(self, page: ProviderPage) -> &'static str {
+        match (self, page) {
+            (Self::Codex, ProviderPage::Usage) => "https://chatgpt.com/settings/usage?tab=overview",
+            (Self::Codex, ProviderPage::Status) => "https://status.openai.com/",
+            (Self::Claude, ProviderPage::Usage) => "https://claude.ai/settings/usage",
+            (Self::Claude, ProviderPage::Status) => "https://status.claude.com/",
+            (Self::Copilot, ProviderPage::Usage) => "https://github.com/settings/copilot",
+            (Self::Copilot, ProviderPage::Status) => "https://www.githubstatus.com/",
+            (Self::Antigravity, ProviderPage::Usage) => {
+                "https://antigravity.google/docs/cli/commands/usage/"
+            }
+            (Self::Antigravity, ProviderPage::Status) => {
+                "https://www.google.com/appsstatus/dashboard/"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum LoginProvider {
@@ -393,15 +456,6 @@ impl LoginProvider {
         match self {
             Self::Codex => &["login"],
             Self::Claude => &["auth", "login", "--claudeai"],
-        }
-    }
-
-    fn page_url(self, page: ProviderPage) -> &'static str {
-        match (self, page) {
-            (Self::Codex, ProviderPage::Usage) => "https://chatgpt.com/settings/usage?tab=overview",
-            (Self::Codex, ProviderPage::Status) => "https://status.openai.com/",
-            (Self::Claude, ProviderPage::Usage) => "https://claude.ai/settings/usage",
-            (Self::Claude, ProviderPage::Status) => "https://status.claude.com/",
         }
     }
 }
@@ -597,7 +651,22 @@ fn resolve_cli_binary(provider: LoginProvider) -> Option<PathBuf> {
 }
 
 fn cli_binary_candidates(provider: LoginProvider) -> Vec<PathBuf> {
-    let executable = provider.executable();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut candidates = tool_candidates(provider.executable());
+    // Desktop sessions often lack the Node version-manager directory that
+    // holds `codex`, but the ChatGPT desktop app ships a native Codex CLI that
+    // supports `codex login`. Keep it last so user installs take priority.
+    #[cfg(target_os = "linux")]
+    if provider == LoginProvider::Codex {
+        candidates.push(PathBuf::from(LINUX_BUNDLED_CODEX_CLI));
+    }
+
+    candidates
+}
+
+/// Where a command-line tool may be. Apps started from the desktop often get a
+/// short `PATH`.
+fn tool_candidates(executable: &str) -> Vec<PathBuf> {
     let mut candidates = env::var_os("PATH")
         .map(|path| {
             env::split_paths(&path)
@@ -610,6 +679,8 @@ fn cli_binary_candidates(provider: LoginProvider) -> Vec<PathBuf> {
         PathBuf::from("/opt/homebrew/bin").join(executable),
         PathBuf::from("/usr/local/bin").join(executable),
         PathBuf::from("/usr/bin").join(executable),
+        PathBuf::from("/snap/bin").join(executable),
+        PathBuf::from("/home/linuxbrew/.linuxbrew/bin").join(executable),
     ]);
     if let Ok(home) = home_dir() {
         candidates.extend([
@@ -618,14 +689,6 @@ fn cli_binary_candidates(provider: LoginProvider) -> Vec<PathBuf> {
             home.join(".npm-global").join("bin").join(executable),
         ]);
     }
-    // Desktop sessions often lack the Node version-manager directory that
-    // holds `codex`, but the ChatGPT desktop app ships a native Codex CLI that
-    // supports `codex login`. Keep it last so user installs take priority.
-    #[cfg(target_os = "linux")]
-    if provider == LoginProvider::Codex {
-        candidates.push(PathBuf::from(LINUX_BUNDLED_CODEX_CLI));
-    }
-
     candidates
 }
 
@@ -917,10 +980,11 @@ fn save_widget_settings(
             "lilimit tells you when a limit runs low or resets.",
         );
     }
-    if next.keychain_access != existing.keychain_access {
+    let reads_keychain_anew = next.keychain_access != existing.keychain_access;
+    if reads_keychain_anew || next.services() != existing.services() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = collect_usage_snapshot(app, true, false).await;
+            let _ = collect_usage_snapshot(app, reads_keychain_anew, false).await;
         });
     }
 
@@ -980,6 +1044,11 @@ fn queue_window_position_persist(pending: &Arc<PendingWindowPosition>, x: i32, y
     });
 }
 
+/// To be called before lilimit ends.
+fn save_pending_window_position(app: &AppHandle) {
+    flush_pending_window_position(app.state::<Arc<PendingWindowPosition>>().inner());
+}
+
 fn flush_pending_window_position(pending: &PendingWindowPosition) {
     let position = pending
         .position
@@ -991,11 +1060,22 @@ fn flush_pending_window_position(pending: &PendingWindowPosition) {
     }
 }
 
-fn base_window_size(display_mode: DisplayMode) -> (f64, f64) {
+fn base_window_size(display_mode: DisplayMode, provider_count: usize) -> (f64, f64) {
     match display_mode {
-        DisplayMode::Simple => (SIMPLE_WIDTH, SIMPLE_HEIGHT),
+        DisplayMode::Simple => {
+            let extra_rows = provider_count.div_ceil(2).saturating_sub(1);
+            (
+                SIMPLE_WIDTH,
+                SIMPLE_HEIGHT + SIMPLE_ROW_HEIGHT * extra_rows as f64,
+            )
+        }
         DisplayMode::Full => (FULL_WIDTH, FULL_HEIGHT),
     }
+}
+
+/// The window at 100% with these settings.
+fn configured_window_size(settings: &WidgetSettings, display_mode: DisplayMode) -> (f64, f64) {
+    base_window_size(display_mode, 2 + settings.services().len())
 }
 
 // The largest fraction of the requested scale that still fits the current
@@ -1006,11 +1086,10 @@ fn base_window_size(display_mode: DisplayMode) -> (f64, f64) {
 fn fit_scale_to_work_area<R: Runtime>(
     window: &WebviewWindow<R>,
     position: PhysicalPosition<i32>,
-    display_mode: DisplayMode,
-    scale: f64,
+    settings: &WidgetSettings,
 ) -> f64 {
-    let scale = clamp_scale(scale);
-    let (base_width, base_height) = base_window_size(display_mode);
+    let scale = clamp_scale(settings.scale);
+    let (base_width, base_height) = configured_window_size(settings, settings.display_mode);
     let Some((left, top, right, bottom, scale_factor)) = work_area_for_position(window, position)
     else {
         return scale;
@@ -1044,7 +1123,7 @@ fn apply_window_settings<R: Runtime>(
     settings: &WidgetSettings,
     preserve_right_edge: bool,
 ) -> Option<PhysicalPosition<i32>> {
-    let (base_width, base_height) = base_window_size(settings.display_mode);
+    let (base_width, base_height) = configured_window_size(settings, settings.display_mode);
     let current_position = window.outer_position().ok();
     let current_size = window.outer_size().ok();
 
@@ -1060,8 +1139,7 @@ fn apply_window_settings<R: Runtime>(
     // Cap the requested scale to what this monitor can show so the window never
     // overflows the work area. The same effective scale drives both the resize
     // and the zoom so the content always fills the frame exactly.
-    let effective_scale =
-        fit_scale_to_work_area(window, position, settings.display_mode, settings.scale);
+    let effective_scale = fit_scale_to_work_area(window, position, settings);
     let width = base_width * effective_scale;
     let height = base_height * effective_scale;
 
@@ -1231,14 +1309,38 @@ fn get_usage_snapshot() -> UsageSnapshotResponse {
 
 /// Opens one of a fixed set of provider pages in the default browser.
 #[tauri::command]
-fn open_provider_page(provider: LoginProvider, page: ProviderPage) -> Result<(), String> {
+fn open_provider_page(provider: PageOwner, page: ProviderPage) -> Result<(), String> {
+    open_in_browser(provider.page_url(page))
+}
+
+#[tauri::command]
+fn open_release_page() -> Result<(), String> {
+    open_in_browser(updates::RELEASES_URL)
+}
+
+#[tauri::command]
+fn get_update_status(app: AppHandle) -> UpdateStatus {
+    updates::status(&app)
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> UpdateStatus {
+    updates::check(&app).await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> UpdateStatus {
+    updates::install(&app).await
+}
+
+fn open_in_browser(url: &'static str) -> Result<(), String> {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else {
         "xdg-open"
     };
     let mut child = Command::new(opener)
-        .arg(provider.page_url(page))
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1652,7 +1754,7 @@ fn set_last_collection_error(error: Option<String>) {
         .unwrap_or_else(PoisonError::into_inner) = error;
 }
 
-/// Reads both quotas, stores them, and shows them everywhere.
+/// Reads all quotas, stores them, and shows them everywhere.
 async fn collect_usage_snapshot(
     app: AppHandle,
     force: bool,
@@ -1718,6 +1820,21 @@ async fn collect_provider_quotas(
     };
     let (previous_codex, previous_claude) = (previous("Codex"), previous("Claude"));
 
+    // These tools take their time, so they run beside the other requests.
+    let service_readings = settings
+        .services()
+        .into_iter()
+        .map(|service| {
+            let reading = tauri::async_runtime::spawn_blocking(move || {
+                let binary = tool_candidates(service.tool())
+                    .into_iter()
+                    .find(|path| path.is_file());
+                service.read(binary.as_deref(), Utc::now())
+            });
+            (service, reading)
+        })
+        .collect::<Vec<_>>();
+
     let codex_result = collect_codex_provider(&client, previous_codex).await;
     let claude_result = collect_claude_provider(
         &client,
@@ -1729,8 +1846,17 @@ async fn collect_provider_quotas(
     )
     .await;
 
+    let mut results = vec![("Codex", codex_result), ("Claude", claude_result)];
+    for (service, reading) in service_readings {
+        let reading = reading
+            .await
+            .unwrap_or_else(|error| Err(ServiceError::Temporary(error.to_string())));
+        let name = service.name();
+        results.push((name, service_result(service, reading, previous(name))));
+    }
+
     let now = Utc::now();
-    for result in [&codex_result, &claude_result] {
+    for (_, result) in &results {
         let ProviderCollectionResult::Provider(provider) = result else {
             continue;
         };
@@ -1747,12 +1873,12 @@ async fn collect_provider_quotas(
     }
     store_collector_state(collector_state);
 
-    let any_available = [&codex_result, &claude_result]
+    let any_available = results
         .iter()
-        .any(|result| !matches!(result, ProviderCollectionResult::Unavailable(_)));
+        .any(|(_, result)| !matches!(result, ProviderCollectionResult::Unavailable(_)));
     let mut providers = Vec::new();
     let mut errors = Vec::new();
-    for (name, result) in [("Codex", codex_result), ("Claude", claude_result)] {
+    for (name, result) in results {
         match result {
             ProviderCollectionResult::Provider(provider) => providers.push(provider),
             ProviderCollectionResult::Cached { provider, warning } => {
@@ -1887,7 +2013,8 @@ fn with_current_history(mut snapshot: UsageSnapshotFile) -> UsageSnapshotFile {
         if current.known {
             provider.history = match provider.name.as_str() {
                 "Codex" => current.codex.clone(),
-                _ => current.claude.clone(),
+                "Claude" => current.claude.clone(),
+                _ => None,
             };
         }
         // Yesterday's sums must not appear as today's.
@@ -2166,19 +2293,43 @@ async fn collect_codex_provider(
 ) -> ProviderCollectionResult {
     match fetch_codex_provider(client).await {
         Ok(provider) => ProviderCollectionResult::Provider(provider),
-        Err(error) => {
-            let message = error.to_string();
-            if let Some(provider) = previous {
-                if should_preserve_cached_provider(&error) {
-                    return ProviderCollectionResult::Cached {
-                        provider: stale_provider(provider, message.clone()),
-                        warning: format!("{message}; showing cached data"),
-                    };
-                }
-            }
+        Err(error) => failed_result(&error, previous),
+    }
+}
 
-            ProviderCollectionResult::Unavailable(message)
+fn service_result(
+    service: Service,
+    reading: Result<services::Reading, ServiceError>,
+    previous: Option<ProviderUsage>,
+) -> ProviderCollectionResult {
+    match reading {
+        Ok(reading) => ProviderCollectionResult::Provider(ProviderUsage {
+            plan_text: reading.plan,
+            ..ProviderUsage::read(service.name(), reading.rows, Utc::now())
+        }),
+        Err(ServiceError::Setup(message)) => {
+            failed_result(&UsageFetchError::Message(message), previous)
         }
+        Err(ServiceError::Temporary(message)) => {
+            failed_result(&UsageFetchError::Request(message), previous)
+        }
+    }
+}
+
+/// The last numbers if they are still worth showing, else only the error.
+fn failed_result(
+    error: &UsageFetchError,
+    previous: Option<ProviderUsage>,
+) -> ProviderCollectionResult {
+    let message = error.to_string();
+    match previous {
+        Some(provider) if should_preserve_cached_provider(error) => {
+            ProviderCollectionResult::Cached {
+                provider: stale_provider(provider, message.clone()),
+                warning: format!("{message}; showing cached data"),
+            }
+        }
+        _ => ProviderCollectionResult::Unavailable(message),
     }
 }
 
@@ -2245,17 +2396,7 @@ async fn collect_claude_provider(
                 schedule_claude_backoff(collector_state, *retry_after);
             }
 
-            let message = error.to_string();
-            if let Some(provider) = previous {
-                if should_preserve_cached_provider(&error) {
-                    return ProviderCollectionResult::Cached {
-                        provider: stale_provider(provider, message.clone()),
-                        warning: format!("{message}; showing cached data"),
-                    };
-                }
-            }
-
-            ProviderCollectionResult::Unavailable(message)
+            failed_result(&error, previous)
         }
     }
 }
@@ -3426,9 +3567,7 @@ fn reapply_widget_scale(app: AppHandle) {
     let settings = read_widget_settings().unwrap_or_default();
     if let Some(window) = app.get_webview_window("main") {
         let effective_scale = match window.outer_position().ok() {
-            Some(position) => {
-                fit_scale_to_work_area(&window, position, settings.display_mode, settings.scale)
-            }
+            Some(position) => fit_scale_to_work_area(&window, position, &settings),
             None => clamp_scale(settings.scale),
         };
         let _ = window.set_zoom(effective_scale);
@@ -3503,8 +3642,9 @@ struct BaseWindowSizes {
 // keeps the two sides from drifting.
 #[tauri::command]
 fn get_scale_bounds() -> ScaleBounds {
-    let (simple_width, simple_height) = base_window_size(DisplayMode::Simple);
-    let (full_width, full_height) = base_window_size(DisplayMode::Full);
+    let settings = read_widget_settings().unwrap_or_default();
+    let (simple_width, simple_height) = configured_window_size(&settings, DisplayMode::Simple);
+    let (full_width, full_height) = configured_window_size(&settings, DisplayMode::Full);
     ScaleBounds {
         min_scale: MIN_SCALE,
         max_scale: MAX_SCALE,
@@ -3598,6 +3738,8 @@ struct TrayUsageMetric {
     color: [u8; 4],
 }
 
+const MAX_TRAY_BARS: usize = 4;
+
 fn tray_usage_metrics(providers: &[ProviderUsage], display: QuotaDisplay) -> Vec<TrayUsageMetric> {
     providers
         .iter()
@@ -3608,13 +3750,15 @@ fn tray_usage_metrics(providers: &[ProviderUsage], display: QuotaDisplay) -> Vec
                 color: tray_provider_bar_color(&provider.name, provider.stale),
             })
         })
-        .take(2)
+        .take(MAX_TRAY_BARS)
         .collect()
 }
 
 fn tray_provider_bar_color(name: &str, stale: bool) -> [u8; 4] {
     let mut color = match name {
         "Codex" => [27, 163, 194, 255],
+        "Copilot" => [154, 120, 224, 255],
+        "Antigravity" => [134, 169, 47, 255],
         _ => [220, 125, 90, 255],
     };
     if stale {
@@ -3640,10 +3784,11 @@ fn render_tray_usage_bar_icon(metrics: &[TrayUsageMetric]) -> Image<'static> {
     const TRACK_WIDTH: u32 = 92;
 
     let mut rgba = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
-    let rows: &[(u32, u32)] = if metrics.len() == 1 {
-        &[(16, 12)]
-    } else {
-        &[(9, 10), (25, 10)]
+    let rows: &[(u32, u32)] = match metrics.len() {
+        1 => &[(16, 12)],
+        2 => &[(9, 10), (25, 10)],
+        3 => &[(5, 8), (18, 8), (31, 8)],
+        _ => &[(4, 6), (14, 6), (24, 6), (34, 6)],
     };
 
     for (metric, (y, height)) in metrics.iter().zip(rows.iter().copied()) {
@@ -3765,24 +3910,26 @@ fn main_window_is_visible<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// Rebuilds the tray menu when its text changed. `usage` is `None` when only
 /// the visibility of the widget may have changed.
 fn refresh_tray_menu(app: &AppHandle, usage: Option<Vec<String>>) {
-    static SHOWN: Mutex<Option<(Vec<String>, bool)>> = Mutex::new(None);
+    type Shown = (Vec<String>, bool, Option<String>);
+    static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
     let is_visible = main_window_is_visible(app);
+    let update = updates::available_version();
     let usage = {
         let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
         let usage = usage
-            .or_else(|| shown.as_ref().map(|(usage, _)| usage.clone()))
+            .or_else(|| shown.as_ref().map(|(usage, ..)| usage.clone()))
             .unwrap_or_default();
-        let next = Some((usage.clone(), is_visible));
+        let next = Some((usage.clone(), is_visible, update.clone()));
         if *shown == next {
             return;
         }
         *shown = next;
         usage
     };
-    if let Ok(menu) = build_tray_menu(app, &usage, is_visible) {
+    if let Ok(menu) = build_tray_menu(app, &usage, is_visible, update.as_deref()) {
         let _ = tray.set_menu(Some(menu));
     }
 }
@@ -3791,6 +3938,7 @@ fn build_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
     usage: &[String],
     is_visible: bool,
+    update: Option<&str>,
 ) -> tauri::Result<Menu<R>> {
     let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
     let menu = Menu::new(app)?;
@@ -3811,6 +3959,14 @@ fn build_tray_menu<R: Runtime>(
     menu.append(&item(REFRESH_ID, "Refresh now")?)?;
     menu.append(&item(SETTINGS_ID, "Settings…")?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    if let Some(version) = update {
+        let text = if updates::can_install() {
+            format!("Update to {version} and restart")
+        } else {
+            format!("Download lilimit {version}")
+        };
+        menu.append(&item(UPDATE_ID, &text)?)?;
+    }
     menu.append(&item(QUIT_ID, "Quit lilimit")?)?;
     Ok(menu)
 }
@@ -3827,8 +3983,21 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         SETTINGS_ID => {
             let _ = open_settings_window(app);
         }
+        UPDATE_ID => {
+            let app = app.clone();
+            if !updates::can_install() {
+                let _ = open_release_page();
+                return;
+            }
+            tauri::async_runtime::spawn(async move {
+                let status = updates::install(&app).await;
+                if status.has_failed() {
+                    let _ = open_settings_window(&app);
+                }
+            });
+        }
         QUIT_ID => {
-            flush_pending_window_position(app.state::<Arc<PendingWindowPosition>>().inner());
+            save_pending_window_position(app);
             app.exit(0);
         }
         _ => show_main_window(app),
@@ -3836,7 +4005,12 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
 }
 
 fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    let menu = build_tray_menu(app.handle(), &[], main_window_is_visible(app.handle()))?;
+    let menu = build_tray_menu(
+        app.handle(),
+        &[],
+        main_window_is_visible(app.handle()),
+        None,
+    )?;
 
     // macOS can show a text status item. GNOME support depends on the
     // shell/session: X11 and AppIndicator-capable setups are more predictable
@@ -3883,6 +4057,7 @@ fn round_window_corners(window: &WebviewWindow) {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -3913,6 +4088,9 @@ fn main() {
             notify::prepare();
             start_history_worker(app.handle().clone());
             start_refresh_loop(app.handle().clone());
+            updates::start(app.handle().clone(), || {
+                read_widget_settings().unwrap_or_default().check_updates
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -3936,6 +4114,10 @@ fn main() {
             refresh_usage,
             login_provider,
             open_provider_page,
+            open_release_page,
+            get_update_status,
+            check_for_update,
+            install_update,
             request_alert_permission,
             get_provider_auth_statuses,
             get_usage_snapshot,
@@ -4493,11 +4675,11 @@ mod tests {
     #[test]
     fn base_window_size_matches_display_mode() {
         assert_eq!(
-            base_window_size(DisplayMode::Simple),
+            base_window_size(DisplayMode::Simple, 2),
             (SIMPLE_WIDTH, SIMPLE_HEIGHT)
         );
         assert_eq!(
-            base_window_size(DisplayMode::Full),
+            base_window_size(DisplayMode::Full, 4),
             (FULL_WIDTH, FULL_HEIGHT)
         );
     }
@@ -4507,7 +4689,7 @@ mod tests {
         // The effective scale multiplies both base dimensions; out-of-range
         // factors are clamped first. (apply_window_settings applies this same
         // base * effective_scale product after the work-area fit cap.)
-        let (base_w, base_h) = base_window_size(DisplayMode::Full);
+        let (base_w, base_h) = base_window_size(DisplayMode::Full, 2);
         assert_eq!(
             (base_w * clamp_scale(1.5), base_h * clamp_scale(1.5)),
             (FULL_WIDTH * 1.5, FULL_HEIGHT * 1.5)
@@ -4663,8 +4845,72 @@ mod tests {
     }
 
     #[test]
+    fn the_mini_view_grows_with_the_services() {
+        let size = |copilot, antigravity| {
+            let settings = WidgetSettings {
+                copilot,
+                antigravity,
+                ..WidgetSettings::default()
+            };
+            configured_window_size(&settings, DisplayMode::Simple)
+        };
+        let one_row = (SIMPLE_WIDTH, SIMPLE_HEIGHT);
+        let two_rows = (SIMPLE_WIDTH, SIMPLE_HEIGHT + SIMPLE_ROW_HEIGHT);
+        assert_eq!(size(false, false), one_row);
+        assert_eq!(size(true, false), two_rows);
+        assert_eq!(size(true, true), two_rows);
+    }
+
+    #[test]
+    fn a_service_keeps_its_numbers_only_while_unreachable() {
+        let previous = || {
+            let rows = vec![UsageRow::new("monthly", "Premium", 40.0, None, None, now())];
+            Some(ProviderUsage::read("Copilot", rows, now()))
+        };
+        let result = |reading| service_result(Service::Copilot, reading, previous());
+
+        let unreachable = result(Err(ServiceError::Temporary("no connection".to_string())));
+        let ProviderCollectionResult::Cached { provider, .. } = unreachable else {
+            panic!("the last numbers are gone");
+        };
+        assert!(provider.stale);
+        assert_eq!(provider.usage_rows.len(), 1);
+
+        let signed_out = result(Err(ServiceError::Setup("Run it.".to_string())));
+        assert!(
+            matches!(signed_out, ProviderCollectionResult::Unavailable(text) if text == "Run it.")
+        );
+    }
+
+    #[test]
+    fn every_provider_gets_its_own_tray_bar() {
+        let colors = ["Codex", "Claude", "Copilot", "Antigravity"]
+            .map(|name| tray_provider_bar_color(name, false));
+        assert_eq!(HashSet::from(colors).len(), 4);
+        for count in 1..=MAX_TRAY_BARS {
+            let metrics = colors[..count]
+                .iter()
+                .map(|color| TrayUsageMetric {
+                    percent: 100.0,
+                    color: *color,
+                })
+                .collect::<Vec<_>>();
+            let icon = render_tray_usage_bar_icon(&metrics);
+            let drawn = icon.rgba().chunks_exact(4).collect::<HashSet<_>>();
+            for color in &colors[..count] {
+                assert!(drawn.contains(color.as_slice()), "{count} bars: {color:?}");
+            }
+        }
+    }
+
+    #[test]
     fn opens_only_known_https_pages() {
-        for provider in [LoginProvider::Codex, LoginProvider::Claude] {
+        for provider in [
+            PageOwner::Codex,
+            PageOwner::Claude,
+            PageOwner::Copilot,
+            PageOwner::Antigravity,
+        ] {
             for page in [ProviderPage::Usage, ProviderPage::Status] {
                 assert!(provider.page_url(page).starts_with("https://"));
             }

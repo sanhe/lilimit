@@ -88,12 +88,26 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      # Installed copies accept an update only if it is signed with the key whose
+      # public half is in tauri.conf.json. Without that key, releases are built
+      # without updates.
+      - name: Choose the build arguments
+        id: build
+        run: |
+          args="--bundles deb,appimage"
+          if [ -n "$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json)" ]; then
+            args="$args --config src-tauri/updates.conf.json"
+          fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
       - name: Build and upload Ubuntu artifacts
         uses: tauri-apps/tauri-action@v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          args: --bundles deb,appimage
+          args: ${{ steps.build.outputs.args }}
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || 'lilimit-v__VERSION__' }}
           releaseName: lilimit v__VERSION__
           releaseBody: |

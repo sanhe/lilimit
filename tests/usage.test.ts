@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   chartDays,
+  chosenProviders,
   combinedPeriod,
   evenPacePercent,
   headlineRow,
@@ -15,7 +16,8 @@ import {
   topModels,
   visibleRows,
 } from "../src/usage.ts";
-import { history, later, NOW, period, provider, row, SETTINGS } from "./fixtures.ts";
+import type { WidgetSettings } from "../src/types.ts";
+import { history, later, NOW, period, provider, row, SETTINGS, snapshot } from "./fixtures.ts";
 
 test("both displays add up to 100 and never hide a small rest", () => {
   for (const left of [0, 0.4, 12.5, 37.4, 99.6, 100]) {
@@ -138,4 +140,26 @@ test("the chart falls back to tokens when nothing has a price", () => {
   );
   assert.equal(days[29]?.parts[0]?.height, 100);
   assert.deepEqual(chartDays([]), []);
+});
+
+test("a service disappears as soon as it is turned off", () => {
+  const all = snapshot(provider("Codex"), provider("Copilot"), provider("Antigravity"));
+  const names = (values: Partial<WidgetSettings>): string[] =>
+    chosenProviders(all, { ...SETTINGS, ...values }).map(({ name }) => name);
+  assert.deepEqual(names({}), ["Codex"]);
+  assert.deepEqual(names({ copilot: true }), ["Codex", "Copilot"]);
+  assert.deepEqual(names({ antigravity: true }), ["Codex", "Antigravity"]);
+  assert.deepEqual(chosenProviders(null, SETTINGS), []);
+});
+
+test("without a window for the whole account, the fullest other one comes second", () => {
+  const copilot = provider("Copilot", {
+    usageRows: [
+      row("a", "A", { percentLeft: 90 }),
+      row("b", "B", { percentLeft: 20 }),
+      row("c", "C", { percentLeft: 60 }),
+    ],
+    headlineId: "b",
+  });
+  assert.equal(secondaryRow(copilot)?.id, "c");
 });

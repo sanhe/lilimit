@@ -124,3 +124,53 @@ test("says when older sessions are still being read", () => {
   const done = provider("Codex", { history: history() });
   assert.doesNotMatch(text({ snapshot: snapshot(done) }), /older sessions/);
 });
+
+const COPILOT = provider("Copilot", {
+  usageRows: [
+    row("copilot-chat", "Chat", { percentLeft: 100 }),
+    row("copilot-completions", "Completions", { percentLeft: 89.2, detail: "215 of 2,000" }),
+  ],
+  headlineId: "copilot-completions",
+});
+
+test("a further service appears in both views and as a tab", () => {
+  const all = snapshot(provider("Codex"), provider("Claude"), COPILOT);
+  const mini = text({ settings: { ...SETTINGS, displayMode: "simple" }, snapshot: all });
+  assert.match(mini, /Copilot completions 89% left/);
+  const full = text({ snapshot: all });
+  assert.match(full, /Completions 89% left 215 of 2,000/);
+  assert.match(full, /Chat 100% left/);
+  // Three names and their numbers do not fit beside the overview.
+  assert.match(full, /Overview Codex Claude Copilot/);
+  assert.match(text({ snapshot: all, tab: "Copilot" }), /Completions/);
+});
+
+test("a service that needs setting up says how, without a sign-in button", () => {
+  const message = 'Run "gh auth login" in a terminal to see Copilot.';
+  const copilot = provider("Copilot", { usageRows: [], stale: true, error: message });
+  const markup = renderWidget(state({ snapshot: snapshot(provider("Codex"), copilot) })).markup;
+  assert.match(markup, /gh auth login/);
+  assert.doesNotMatch(markup, /data-action="sign-in"/);
+});
+
+test("the full view offers an update that was found", () => {
+  const update = {
+    isSupported: true,
+    canInstall: true,
+    phase: "idle",
+    isChecked: true,
+    error: null,
+  } as const;
+  assert.doesNotMatch(text({ update: { ...update, version: null } }), /available/);
+  const offer = text({ update: { ...update, version: "1.3.0" } });
+  assert.match(offer, /lilimit 1\.3\.0 is available\. Install and restart/);
+  const packaged = { ...update, version: "1.3.0", canInstall: false };
+  assert.match(text({ update: packaged }), /available\. Download it/);
+});
+
+test("a long title is shortened next to the name in the mini view", () => {
+  const usageRows = [row("antigravity-3p-weekly", "Claude and GPT weekly", { percentLeft: 25 })];
+  const antigravity = provider("Antigravity", { usageRows, headlineId: "antigravity-3p-weekly" });
+  const settings = { ...SETTINGS, displayMode: "simple" as const };
+  assert.match(text({ settings, snapshot: snapshot(antigravity) }), /Antigravity weekly 25% left/);
+});

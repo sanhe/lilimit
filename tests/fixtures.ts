@@ -22,6 +22,9 @@ export const SETTINGS: WidgetSettings = {
   lowPowerMode: "off",
   hideClaudeRoutines: false,
   hideEmail: false,
+  copilot: false,
+  antigravity: false,
+  checkUpdates: true,
   alerts: false,
   quotaDisplay: "left",
   resetDisplay: "countdown",
@@ -87,6 +90,7 @@ export function state(values: Partial<WidgetState> = {}): WidgetState {
   return {
     settings: SETTINGS,
     snapshot: snapshot(provider("Codex"), provider("Claude")),
+    update: null,
     tab: "overview",
     period: "week",
     now: NOW,

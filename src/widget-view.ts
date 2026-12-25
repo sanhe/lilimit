@@ -10,16 +10,19 @@ import {
 import { html, type Html } from "./html.ts";
 import * as icons from "./icons.ts";
 import type {
+  AccountName,
   PeriodName,
   PeriodUsage,
   ProviderName,
   ProviderUsage,
   Tab,
+  UpdateStatus,
   UsageRow,
   UsageSnapshot,
   WidgetSettings,
 } from "./types.ts";
 import {
+  ACCOUNTS,
   chartDays,
   combinedPeriod,
   evenPacePercent,
@@ -28,7 +31,6 @@ import {
   isInPeriod,
   levelOf,
   paceNote,
-  PROVIDERS,
   secondaryRow,
   seriesOf,
   shownPercent,
@@ -41,12 +43,13 @@ import {
 export type WidgetState = {
   settings: WidgetSettings;
   snapshot: UsageSnapshot | null;
+  update: UpdateStatus | null;
   tab: Tab;
   period: PeriodName;
   now: number;
   isMac: boolean;
   isRefreshing: boolean;
-  signingIn: ProviderName | null;
+  signingIn: AccountName | null;
   /** Something the user just tried did not work. */
   problem: string | null;
 };
@@ -98,7 +101,7 @@ function renderMeter(row: UsageRow, state: WidgetState): Html {
   </div>`;
 }
 
-function signInButton(name: ProviderName, state: WidgetState, label = "Sign in"): Html {
+function signInButton(name: AccountName, state: WidgetState, label = "Sign in"): Html {
   const isWaiting = state.signingIn === name;
   return html`<button type="button" class="button" data-action="sign-in" data-value="${name}"${state.signingIn !== null && html` disabled`}>${isWaiting ? "Finish in your browser" : label}</button>`;
 }
@@ -113,6 +116,10 @@ function needsKeychain(name: ProviderName, state: WidgetState): boolean {
 
 const IS_OFFLINE = /sending request|decoding response|timed out|timeout|connect|network|dns|HTTP 5/i;
 const IS_SIGNED_OUT = /credential|oauth|auth\.json|api-key|unauthorized|log in|authenticate/i;
+
+function isAccount(name: ProviderName): name is AccountName {
+  return ACCOUNTS.some((account) => account === name);
+}
 
 export type ErrorNote = { text: string; action: Html | null };
 
@@ -129,7 +136,8 @@ export function errorNote(name: ProviderName, error: string, state: WidgetState)
     const retry = limited[1] === undefined ? "" : ` Next try ${limited[1]}.`;
     return { text: `${name} asked to check less often.${retry}`, action: null };
   }
-  if (IS_SIGNED_OUT.test(error)) {
+  // Errors of the other services already say what to do.
+  if (isAccount(name) && IS_SIGNED_OUT.test(error)) {
     return { text: `Sign in to ${name} to see its limits.`, action: signInButton(name, state) };
   }
   if (IS_OFFLINE.test(error)) {
@@ -166,7 +174,7 @@ function renderStart(state: WidgetState): Html {
     ${renderControls(state)}
     <p class="start-title">Connect your accounts</p>
     <div class="start-actions" title="${error}">
-      ${PROVIDERS.map((name) =>
+      ${ACCOUNTS.map((name) =>
         needsKeychain(name, state)
           ? allowKeychainButton(`Read ${name} sign-in`)
           : signInButton(name, state, `Sign in to ${name}`),
@@ -207,7 +215,7 @@ function renderGauge(provider: ProviderUsage, state: WidgetState): Html {
   const pace = paceNote(row, state.now);
   const second = secondaryRow(provider);
   return html`<section class="gauge" data-provider="${provider.name}" data-level="${levelOf(row.percentLeft)}">
-    <h2 class="split">${provider.name} <span class="quiet">${row.title.toLowerCase()}</span></h2>
+    <h2 class="split">${provider.name} <span class="quiet" title="${row.title}">${gaugeLabel(row.title)}</span></h2>
     <p class="gauge-value"><strong>${shownPercent(row.percentLeft, quotaDisplay)}%</strong> ${quotaDisplay}</p>
     ${renderMeter(row, state)}
     <p>${formatReset(row.resetsAt, resetDisplay, state.now)}</p>
@@ -239,13 +247,32 @@ function renderFull(state: WidgetState): Html {
     </header>
     <div class="tabs" role="tablist" aria-label="Views">
       ${renderTab("overview", null, state)}
-      ${providers.map((provider) => renderTab(provider.name, provider, state))}
+      ${providers.map((provider) =>
+        // More names than this leave no room for their numbers.
+        renderTab(provider.name, providers.length > 2 ? null : provider, state),
+      )}
     </div>
     <div class="scroll" role="tabpanel" data-scroll="${state.tab}">
       ${state.problem !== null && html`<p class="notice" role="alert">${state.problem}</p>`}
+      ${state.update !== null && state.update.version !== null && renderUpdate(state.update)}
       ${selected ? renderProvider(selected, state) : renderOverview(providers, state)}
     </div>
   </main>`;
+}
+
+function renderUpdate({ version, phase, error, canInstall }: UpdateStatus): Html {
+  const byHand = error !== null || !canInstall;
+  const isInstalling = phase === "installing";
+  return html`<div class="notice" role="status">
+    <p>${error ?? `lilimit ${version} is available.`}</p>
+    <button type="button" class="button" data-action="${byHand ? "open-releases" : "install-update"}"${isInstalling && html` disabled`}>${isInstalling ? "Installing" : byHand ? "Download it" : "Install and restart"}</button>
+  </div>`;
+}
+
+/** What fits next to the name. The whole title is in the tooltip. */
+function gaugeLabel(title: string): string {
+  const label = title.toLowerCase();
+  return label.length > 12 ? label.slice(label.lastIndexOf(" ") + 1) : label;
 }
 
 function renderTab(tab: Tab, provider: ProviderUsage | null, state: WidgetState): Html {
