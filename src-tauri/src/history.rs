@@ -1841,12 +1841,16 @@ mod tests {
             );
         }
         let mut store = dir.store();
-        // Even without any time left, each pass reads something.
-        for tokens in [10, 20, 30, 40] {
+        let mut scan = || {
             let progress = store.scan(&dir.roots(), today(), 1, Duration::ZERO);
-            assert_eq!(claude_tokens(&store), tokens);
-            assert_eq!(progress.complete, tokens == 40);
-        }
+            (progress.complete, claude_tokens(&store))
+        };
+        assert_eq!(scan(), (false, 10));
+        // Even without any time left, each pass reads a block of a file or
+        // finds its end, so two passes per file are enough.
+        let passes = (2..=8).find(|_| scan().0);
+        assert!(passes.is_some());
+        assert_eq!(claude_tokens(&store), 40);
     }
 
     #[test]

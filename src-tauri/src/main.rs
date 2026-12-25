@@ -30,7 +30,7 @@ use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Position, Runtime, Size,
     WebviewWindow, WindowEvent,
 };
-use tauri_plugin_global_shortcut::ShortcutState;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use alerts::AlertState;
 use history::{HistoryRoots, HistoryStore, ProviderHistory};
@@ -453,6 +453,13 @@ fn widget_settings_path() -> Result<PathBuf, String> {
     Ok(lilimit_config_dir()?.join(SETTINGS_FILE))
 }
 
+/// Guards every read-change-write of the settings file. The window position is
+/// saved from another thread.
+fn lock_settings() -> MutexGuard<'static, ()> {
+    static SETTINGS: Mutex<()> = Mutex::new(());
+    SETTINGS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn read_widget_settings() -> Result<WidgetSettings, String> {
     let path = widget_settings_path()?;
     let contents = match fs::read_to_string(&path) {
@@ -535,7 +542,27 @@ fn collector_state_path() -> Result<PathBuf, String> {
     Ok(lilimit_config_dir()?.join(COLLECTOR_STATE_FILE))
 }
 
+/// The latest state, also when it could not be written. Otherwise an alert
+/// would repeat with every refresh.
+static COLLECTOR_STATE: Mutex<Option<CollectorState>> = Mutex::new(None);
+
+fn store_collector_state(state: CollectorState) {
+    if let Err(error) = write_collector_state(&state) {
+        eprintln!("lilimit could not save its collector state: {error}");
+    }
+    *COLLECTOR_STATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(state);
+}
+
 fn read_collector_state() -> CollectorState {
+    let latest = COLLECTOR_STATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(state) = latest {
+        return state;
+    }
     let Ok(path) = collector_state_path() else {
         return CollectorState::default();
     };
@@ -856,6 +883,7 @@ fn save_widget_settings(
     let mut next = settings;
     next.scale = clamp_scale(next.scale);
     flush_pending_window_position(app.state::<Arc<PendingWindowPosition>>().inner());
+    let guard = lock_settings();
     let existing = read_widget_settings().unwrap_or_default();
     // The backend owns the window position: the UI's copy goes stale whenever
     // the user drags the widget, so positions echoed back here are ignored.
@@ -880,6 +908,7 @@ fn save_widget_settings(
             }
         }
     }
+    drop(guard);
     let _ = app.emit("settings-changed", &next);
     sync_tray_from_stored_snapshot(&app);
     if next.alerts && !existing.alerts {
@@ -921,6 +950,7 @@ fn open_settings_window(app: &AppHandle) -> Result<(), String> {
 }
 
 fn persist_window_position(x: i32, y: i32) -> Result<(), String> {
+    let _guard = lock_settings();
     let mut settings = read_widget_settings().unwrap_or_default();
     settings.window_position = Some(WindowPosition { x, y });
     write_widget_settings(&settings)
@@ -1313,7 +1343,15 @@ enum UsageFetchError {
     Unauthorized,
     AuthenticationRequired(String),
     RateLimited(Option<DateTime<Utc>>),
+    /// The provider could not be reached or sent something unexpected.
+    Request(String),
     Message(String),
+}
+
+impl From<reqwest::Error> for UsageFetchError {
+    fn from(error: reqwest::Error) -> Self {
+        UsageFetchError::Request(error.without_url().to_string())
+    }
 }
 
 impl std::fmt::Display for UsageFetchError {
@@ -1327,7 +1365,9 @@ impl std::fmt::Display for UsageFetchError {
                 countdown(*retry_at, Utc::now())
             ),
             UsageFetchError::RateLimited(None) => write!(formatter, "rate limited"),
-            UsageFetchError::Message(message) => write!(formatter, "{message}"),
+            UsageFetchError::Request(message) | UsageFetchError::Message(message) => {
+                write!(formatter, "{message}")
+            }
         }
     }
 }
@@ -1594,9 +1634,7 @@ async fn refresh_usage(app: AppHandle) -> Result<UsageSnapshotResponse, String> 
 /// and the history worker both update it.
 fn lock_snapshot() -> MutexGuard<'static, ()> {
     static SNAPSHOT: Mutex<()> = Mutex::new(());
-    SNAPSHOT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    SNAPSHOT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 static LAST_COLLECTION_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -1604,14 +1642,14 @@ static LAST_COLLECTION_ERROR: Mutex<Option<String>> = Mutex::new(None);
 fn last_collection_error() -> Option<String> {
     LAST_COLLECTION_ERROR
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .clone()
 }
 
 fn set_last_collection_error(error: Option<String>) {
     *LAST_COLLECTION_ERROR
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
+        .unwrap_or_else(PoisonError::into_inner) = error;
 }
 
 /// Reads both quotas, stores them, and shows them everywhere.
@@ -1636,12 +1674,18 @@ async fn collect_usage_snapshot(
                 updated_at: now_iso_string(),
                 providers,
             });
-            write_collected_usage_snapshot(&snapshot)?;
+            if let Err(error) = write_collected_usage_snapshot(&snapshot) {
+                eprintln!("lilimit could not store the snapshot: {error}");
+            }
             UsageSnapshotResponse::new(Some(snapshot), error)
         }
         Err(error) => {
             set_last_collection_error(Some(error.clone()));
-            publish_snapshot(&app, &UsageSnapshotResponse::new(None, Some(error.clone())));
+            let stored = read_collected_usage_snapshot_file().unwrap_or(None);
+            publish_snapshot(
+                &app,
+                &UsageSnapshotResponse::new(stored, Some(error.clone())),
+            );
             return Err(error);
         }
     };
@@ -1701,7 +1745,7 @@ async fn collect_provider_quotas(
             }
         }
     }
-    write_collector_state(&collector_state)?;
+    store_collector_state(collector_state);
 
     let any_available = [&codex_result, &claude_result]
         .iter()
@@ -1735,19 +1779,21 @@ fn publish_snapshot(app: &AppHandle, response: &UsageSnapshotResponse) {
     let _ = app.emit("usage-changed", response);
 }
 
+/// Whether a stored reading can wait for the next refresh. One with a failure,
+/// or from before 0.2, which has no headline window, cannot.
+fn is_complete_reading(provider: &ProviderUsage) -> bool {
+    !provider.stale
+        && provider.error.is_none()
+        && (provider.usage_rows.is_empty() || provider.headline_id.is_some())
+}
+
 /// Refreshes the quotas on a timer. This runs here and not in the widget
 /// because systems pause the timers of hidden web views.
 fn start_refresh_loop(app: AppHandle) {
     thread::spawn(move || {
         let mut last_attempt = read_collected_usage_snapshot_file()
             .unwrap_or(None)
-            // A snapshot with failures is worth another try right away.
-            .filter(|snapshot| {
-                snapshot
-                    .providers
-                    .iter()
-                    .all(|provider| !provider.stale && provider.error.is_none())
-            })
+            .filter(|snapshot| snapshot.providers.iter().all(is_complete_reading))
             .and_then(|snapshot| parse_rfc3339_datetime(&snapshot.updated_at));
         loop {
             if refresh_is_due(
@@ -1762,6 +1808,9 @@ fn start_refresh_loop(app: AppHandle) {
                     false,
                     false,
                 ));
+            }
+            if is_history_from_another_day() {
+                request_history_scan();
             }
             thread::sleep(REFRESH_CHECK_INTERVAL);
         }
@@ -1825,18 +1874,14 @@ static HISTORY_REQUEST: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::ne
 
 fn request_history_scan() {
     let (requested, wake) = &HISTORY_REQUEST;
-    *requested
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    *requested.lock().unwrap_or_else(PoisonError::into_inner) = true;
     wake.notify_all();
 }
 
 /// Puts the newest history into a snapshot. Until the first scan of this run
 /// has a result, history stored earlier today is good enough.
 fn with_current_history(mut snapshot: UsageSnapshotFile) -> UsageSnapshotFile {
-    let current = HISTORY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
     let today = Local::now().date_naive();
     for provider in &mut snapshot.providers {
         if current.known {
@@ -1844,15 +1889,27 @@ fn with_current_history(mut snapshot: UsageSnapshotFile) -> UsageSnapshotFile {
                 "Codex" => current.codex.clone(),
                 _ => current.claude.clone(),
             };
-        } else if provider
-            .history
-            .as_ref()
-            .is_some_and(|history| history.as_of != today)
-        {
-            provider.history = None;
         }
+        // Yesterday's sums must not appear as today's.
+        provider.history = provider
+            .history
+            .take()
+            .filter(|history| history.as_of == today);
     }
     snapshot
+}
+
+/// The history worker sleeps on a clock that stops while the computer sleeps,
+/// so it can miss midnight.
+fn is_history_from_another_day() -> bool {
+    let current = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+    let today = Local::now().date_naive();
+    let is_outdated = |history: &Option<ProviderHistory>| {
+        history
+            .as_ref()
+            .is_some_and(|history| history.as_of != today)
+    };
+    is_outdated(&current.codex) || is_outdated(&current.claude)
 }
 
 /// Keeps the token history up to date, independently of the quota requests:
@@ -1907,12 +1964,10 @@ fn history_pause() -> Duration {
 
 fn wait_for_history_request(pause: Duration) {
     let (requested, wake) = &HISTORY_REQUEST;
-    let requested = requested
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let requested = requested.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut requested, _) = wake
         .wait_timeout_while(requested, pause, |requested| !*requested)
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(PoisonError::into_inner);
     *requested = false;
 }
 
@@ -1939,9 +1994,7 @@ fn publish_history(
 ) {
     let _guard = lock_snapshot();
     {
-        let mut current = HISTORY
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
         if current.known && current.codex == codex && current.claude == claude {
             return;
         }
@@ -2245,30 +2298,16 @@ fn claude_backoff_duration(failures: u32) -> Duration {
     Duration::from_secs(seconds)
 }
 
+/// Old numbers are better than none while the cause may pass by itself.
 fn should_preserve_cached_provider(error: &UsageFetchError) -> bool {
     match error {
-        UsageFetchError::AuthenticationRequired(_) => true,
-        UsageFetchError::RateLimited(_) => true,
+        UsageFetchError::AuthenticationRequired(_)
+        | UsageFetchError::RateLimited(_)
+        | UsageFetchError::Request(_) => true,
         UsageFetchError::Unauthorized => false,
-        UsageFetchError::Message(message) => is_transient_fetch_error(message),
+        // Mostly missing credentials. The Keychain may only have been locked.
+        UsageFetchError::Message(message) => message.contains("timed out"),
     }
-}
-
-fn is_transient_fetch_error(message: &str) -> bool {
-    let lower = message.to_lowercase();
-    lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("connection")
-        || lower.contains("network")
-        || lower.contains("dns")
-        || lower.contains("lookup")
-        || lower.contains("http 408")
-        || lower.contains("http 425")
-        || lower.contains("http 429")
-        || lower.contains("http 500")
-        || lower.contains("http 502")
-        || lower.contains("http 503")
-        || lower.contains("http 504")
 }
 
 async fn fetch_codex_provider(client: &reqwest::Client) -> Result<ProviderUsage, UsageFetchError> {
@@ -2447,14 +2486,13 @@ async fn fetch_codex_pat_whoami(
         .header(reqwest::header::USER_AGENT, "codex_cli_rs/lilimit")
         .header("originator", "codex_cli_rs")
         .send()
-        .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))?;
+        .await?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(UsageFetchError::Unauthorized);
     }
     if !status.is_success() {
-        return Err(UsageFetchError::Message(format!(
+        return Err(UsageFetchError::Request(format!(
             "Codex PAT identity API returned HTTP {}",
             status.as_u16()
         )));
@@ -2462,7 +2500,7 @@ async fn fetch_codex_pat_whoami(
     response
         .json::<CodexPatWhoami>()
         .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))
+        .map_err(UsageFetchError::from)
 }
 
 async fn fetch_codex_usage(
@@ -2481,16 +2519,13 @@ async fn fetch_codex_usage(
         request = request.header("ChatGPT-Account-Id", account_id);
     }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))?;
+    let response = request.send().await?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(UsageFetchError::Unauthorized);
     }
     if !status.is_success() {
-        return Err(UsageFetchError::Message(format!(
+        return Err(UsageFetchError::Request(format!(
             "Codex usage API returned HTTP {}",
             status.as_u16()
         )));
@@ -2499,7 +2534,7 @@ async fn fetch_codex_usage(
     response
         .json::<CodexUsageApiResponse>()
         .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))
+        .map_err(UsageFetchError::from)
 }
 
 async fn fetch_codex_monthly_limit(
@@ -2522,15 +2557,11 @@ async fn fetch_codex_monthly_limit(
         .header("originator", "codex_cli_rs")
         .header("ChatGPT-Account-Id", account_id)
         .send()
-        .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))?;
+        .await?;
     if !response.status().is_success() {
         return Ok(None);
     }
-    let monthly = response
-        .json::<CodexMonthlyUsageResponse>()
-        .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))?;
+    let monthly = response.json::<CodexMonthlyUsageResponse>().await?;
     let effective = monthly.effective_monthly_limit;
     let limit = effective.as_ref().and_then(|value| value.limit);
     let inactive = effective
@@ -2995,7 +3026,7 @@ async fn request_claude_usage(
         .header(reqwest::header::USER_AGENT, user_agent)
         .send()
         .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))
+        .map_err(UsageFetchError::from)
 }
 
 async fn fetch_claude_usage(
@@ -3020,7 +3051,7 @@ async fn fetch_claude_usage(
         ));
     }
     if !status.is_success() {
-        return Err(UsageFetchError::Message(format!(
+        return Err(UsageFetchError::Request(format!(
             "Claude usage API returned HTTP {}",
             status.as_u16()
         )));
@@ -3029,7 +3060,7 @@ async fn fetch_claude_usage(
     response
         .json::<ClaudeOAuthUsageResponse>()
         .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))
+        .map_err(UsageFetchError::from)
 }
 
 async fn fetch_claude_profile_email(
@@ -3042,15 +3073,11 @@ async fn fetch_claude_profile_email(
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .send()
-        .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))?;
+        .await?;
     if !response.status().is_success() {
         return Ok(None);
     }
-    let value = response
-        .json::<Value>()
-        .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))?;
+    let value = response.json::<Value>().await?;
     let email = value
         .get("account")
         .and_then(|account| {
@@ -3433,6 +3460,7 @@ fn preview_widget_scale(app: AppHandle, scale: f64) {
 #[tauri::command]
 fn commit_widget_scale(app: AppHandle, scale: f64) -> Result<(), String> {
     flush_pending_window_position(app.state::<Arc<PendingWindowPosition>>().inner());
+    let _guard = lock_settings();
     let mut settings = read_widget_settings().unwrap_or_default();
     settings.scale = clamp_scale(scale);
     if let Some(window) = app.get_webview_window("main") {
@@ -3743,9 +3771,7 @@ fn refresh_tray_menu(app: &AppHandle, usage: Option<Vec<String>>) {
     };
     let is_visible = main_window_is_visible(app);
     let usage = {
-        let mut shown = SHOWN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
         let usage = usage
             .or_else(|| shown.as_ref().map(|(usage, _)| usage.clone()))
             .unwrap_or_default();
@@ -3859,8 +3885,6 @@ fn main() {
     tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_shortcuts([TOGGLE_SHORTCUT])
-                .expect("failed to configure lilimit shortcut")
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         toggle_main_window(app);
@@ -3872,6 +3896,10 @@ fn main() {
             // Registers Cmd+Shift+L on macOS and Ctrl+Shift+L on Linux.
             // Ubuntu GNOME Wayland may restrict global shortcuts at the
             // compositor level; X11 sessions are generally more predictable.
+            // Another program may own the shortcut, which is no reason not to start.
+            if let Err(error) = app.global_shortcut().register(TOGGLE_SHORTCUT) {
+                eprintln!("lilimit could not register {TOGGLE_SHORTCUT}: {error}");
+            }
             app.manage(Arc::new(PendingWindowPosition::default()));
             let settings = read_widget_settings().unwrap_or_default();
             if let Some(window) = app.get_webview_window("main") {
@@ -4036,6 +4064,42 @@ mod tests {
             parse_provider_cli_status(LoginProvider::Claude, &signed_out),
             (false, None)
         );
+    }
+
+    #[test]
+    fn keeps_old_numbers_unless_the_credentials_are_gone() {
+        // Port 9 of this computer refuses connections, like a missing network.
+        let failed = tauri::async_runtime::block_on(async {
+            http_client()
+                .unwrap()
+                .get("http://127.0.0.1:9/secret-path")
+                .send()
+                .await
+        })
+        .unwrap_err();
+        let error = UsageFetchError::from(failed);
+        assert!(should_preserve_cached_provider(&error));
+        assert!(!error.to_string().contains("secret-path"));
+
+        let message = |text: &str| UsageFetchError::Message(text.to_string());
+        assert!(should_preserve_cached_provider(&message(
+            "Claude Keychain read timed out."
+        )));
+        assert!(!should_preserve_cached_provider(&message(
+            "Codex auth.json not found. Run `codex` to log in."
+        )));
+    }
+
+    #[test]
+    fn readings_with_gaps_are_refreshed_at_once() {
+        let mut provider = tray_providers().remove(0);
+        assert!(is_complete_reading(&provider));
+        provider.headline_id = None;
+        assert!(!is_complete_reading(&provider));
+        provider.usage_rows.clear();
+        assert!(is_complete_reading(&provider));
+        provider.stale = true;
+        assert!(!is_complete_reading(&provider));
     }
 
     #[test]

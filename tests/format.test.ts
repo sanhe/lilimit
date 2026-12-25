@@ -27,6 +27,7 @@ test("reset times follow the chosen display", () => {
   assert.equal(formatReset(later(90), "countdown", NOW), "Resets in 1h 30m");
   assert.match(formatReset(later(90), "clock", NOW) ?? "", /^Resets .*\d{1,2}:30/);
   assert.equal(formatReset(later(-1), "clock", NOW), "Resetting now");
+  assert.equal(formatReset(later(-60), "countdown", NOW), "Has reset since");
   assert.equal(formatReset(null, "countdown", NOW), null);
   assert.equal(formatReset("soon", "countdown", NOW), null);
 });

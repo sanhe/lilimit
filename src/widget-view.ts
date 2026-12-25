@@ -110,7 +110,7 @@ function needsKeychain(name: ProviderName, state: WidgetState): boolean {
   return state.isMac && name === "Claude" && state.settings.keychainAccess === "off";
 }
 
-const IS_OFFLINE = /sending request|timed out|timeout|connect|network|dns|lookup|HTTP 5/i;
+const IS_OFFLINE = /sending request|decoding response|timed out|timeout|connect|network|dns|HTTP 5/i;
 const IS_SIGNED_OUT = /credential|oauth|auth\.json|api-key|unauthorized|log in|authenticate/i;
 
 export type ErrorNote = { text: string; action: Html | null };

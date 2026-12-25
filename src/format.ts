@@ -57,7 +57,8 @@ export function formatReset(
     return null;
   }
   if (time <= now) {
-    return "Resetting now";
+    // Old numbers stay visible while the provider cannot be read.
+    return now - time < 10 * MINUTE_MS ? "Resetting now" : "Has reset since";
   }
   return display === "clock"
     ? `Resets ${formatClock(time, now)}`
