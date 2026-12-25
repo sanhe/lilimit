@@ -24,6 +24,7 @@ import {
   combinedPeriod,
   evenPacePercent,
   headlineRow,
+  lastReadingAt,
   isInPeriod,
   levelOf,
   paceNote,
@@ -186,7 +187,7 @@ function renderMini(state: WidgetState): Html {
     ${
       state.problem !== null
         ? html`<p class="mini-age is-warning" role="alert" title="${state.problem}">${state.problem}</p>`
-        : html`<p class="mini-age quiet">${state.isRefreshing ? "Refreshing" : formatUpdated(state.snapshot?.updatedAt ?? null, state.now)}</p>`
+        : html`<p class="mini-age quiet">${state.isRefreshing ? "Refreshing" : formatUpdated(lastReadingAt(state.snapshot), state.now)}</p>`
     }
     ${renderControls(state)}
   </main>`;
@@ -233,7 +234,7 @@ function renderFull(state: WidgetState): Html {
   const selected = providers.find((provider) => provider.name === state.tab);
   return html`<main class="full">
     <header class="bar">
-      <p>${state.isRefreshing ? "Refreshing" : formatUpdated(snapshot?.updatedAt ?? null, state.now)}</p>
+      <p>${state.isRefreshing ? "Refreshing" : formatUpdated(lastReadingAt(snapshot), state.now)}</p>
       ${renderControls(state)}
     </header>
     <div class="tabs" role="tablist" aria-label="Views">

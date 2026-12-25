@@ -62,7 +62,9 @@ test("old numbers are marked in both views", () => {
     error: "error sending request",
   });
   const mini = { ...SETTINGS, displayMode: "simple" as const };
-  assert.match(text({ settings: mini, snapshot: snapshot(claude) }), /Updated 3h ago/);
+  const shown = text({ settings: mini, snapshot: snapshot(claude) });
+  assert.match(shown, /Updated 3h ago/);
+  assert.doesNotMatch(shown, /Updated 2m ago/);
   assert.match(
     text({ snapshot: snapshot(claude) }),
     /cannot be reached right now.* These numbers are from 3h ago\./,

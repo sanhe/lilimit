@@ -7,6 +7,7 @@ import type {
   ProviderName,
   ProviderUsage,
   UsageRow,
+  UsageSnapshot,
   WidgetSettings,
 } from "./types.ts";
 
@@ -15,6 +16,17 @@ export const HISTORY_DAYS = 30;
 
 export type Level = "ok" | "low" | "critical" | "empty";
 type QuotaDisplay = WidgetSettings["quotaDisplay"];
+
+/** When numbers last arrived. A refresh that failed everywhere does not count. */
+export function lastReadingAt(snapshot: UsageSnapshot | null): string | null {
+  let latest: string | null = null;
+  for (const { updatedAt } of snapshot?.providers ?? []) {
+    if (updatedAt !== null && (latest === null || Date.parse(updatedAt) > Date.parse(latest))) {
+      latest = updatedAt;
+    }
+  }
+  return latest ?? snapshot?.updatedAt ?? null;
+}
 
 export function levelOf(percentLeft: number): Level {
   if (percentLeft <= 0) {
