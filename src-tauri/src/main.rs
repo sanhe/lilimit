@@ -53,6 +53,9 @@ const TOGGLE_SHORTCUT: &str = "CommandOrControl+Shift+L";
 /// Kept here because asking the shortcut plugin from its own handler, which
 /// rebuilds the menu, would wait forever for a lock that the plugin holds.
 static HAS_TOGGLE_SHORTCUT: AtomicBool = AtomicBool::new(false);
+/// How soon after a toggle from the menu the shortcut, or the other way round,
+/// is taken for the same key press.
+const SAME_PRESS_INTERVAL: Duration = Duration::from_millis(500);
 const SETTINGS_FILE: &str = "settings.json";
 const COLLECTED_USAGE_FILE: &str = "collected_snapshot.json";
 const COLLECTOR_STATE_FILE: &str = "collector_state.json";
@@ -3543,7 +3546,35 @@ fn hide_main_window(app: &tauri::AppHandle) {
     refresh_tray_menu(app, None);
 }
 
-fn toggle_main_window(app: &tauri::AppHandle) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleSource {
+    Menu,
+    Shortcut,
+}
+
+/// With the menu open, the item that names the shortcut takes the key press,
+/// and macOS may deliver the same press as the global shortcut once the menu
+/// closes. Two toggles would leave the widget as it was.
+fn is_same_press(
+    last: Option<(ToggleSource, Instant)>,
+    source: ToggleSource,
+    now: Instant,
+) -> bool {
+    last.is_some_and(|(last_source, at)| {
+        last_source != source && now.duration_since(at) < SAME_PRESS_INTERVAL
+    })
+}
+
+fn toggle_main_window(app: &tauri::AppHandle, source: ToggleSource) {
+    static LAST: Mutex<Option<(ToggleSource, Instant)>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if is_same_press(*last, source, now) {
+            return;
+        }
+        *last = Some((source, now));
+    }
     if let Some(window) = app.get_webview_window("main") {
         match window.is_visible() {
             Ok(true) => {
@@ -3982,7 +4013,7 @@ fn build_tray_menu<R: Runtime>(
 
 fn handle_tray_menu(app: &AppHandle, id: &str) {
     match id {
-        TOGGLE_WIDGET_ID => toggle_main_window(app),
+        TOGGLE_WIDGET_ID => toggle_main_window(app, ToggleSource::Menu),
         REFRESH_ID => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -4071,7 +4102,7 @@ fn main() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        toggle_main_window(app);
+                        toggle_main_window(app, ToggleSource::Shortcut);
                     }
                 })
                 .build(),
@@ -4574,6 +4605,22 @@ mod tests {
             { "resets_left": 51, "paused": false },
         ] });
         assert_eq!(claude_saved_resets(&too_many, now()), None);
+    }
+
+    #[test]
+    fn one_key_press_toggles_the_widget_once() {
+        let pressed = Instant::now();
+        let soon = pressed + Duration::from_millis(100);
+        let later = pressed + SAME_PRESS_INTERVAL;
+        let from_menu = Some((ToggleSource::Menu, pressed));
+        let from_shortcut = Some((ToggleSource::Shortcut, pressed));
+
+        assert!(is_same_press(from_menu, ToggleSource::Shortcut, soon));
+        assert!(is_same_press(from_shortcut, ToggleSource::Menu, soon));
+        // Pressing the shortcut twice in a row is two wishes.
+        assert!(!is_same_press(from_shortcut, ToggleSource::Shortcut, soon));
+        assert!(!is_same_press(from_menu, ToggleSource::Shortcut, later));
+        assert!(!is_same_press(None, ToggleSource::Shortcut, pressed));
     }
 
     fn tray_providers() -> Vec<ProviderUsage> {

@@ -1,3 +1,4 @@
+import { toggleShortcut } from "./format.ts";
 import { html, type Html } from "./html.ts";
 import * as icons from "./icons.ts";
 import type { AccountName, ProviderAuthStatus, UpdateStatus, WidgetSettings } from "./types.ts";
@@ -187,7 +188,7 @@ export function renderSettings(state: SettingsState): Html {
         <p class="quiet">lilimit checks every ${settings.lowPowerMode === "on" ? "30" : "5"} minutes${settings.lowPowerMode === "automatic" && ", or every 30 in Low Power Mode"}.</p>
       </section>
       <section class="block quiet">
-        <p class="split"><span>Show or hide the widget</span><kbd>${isMac ? "⇧⌘L" : "Ctrl+Shift+L"}</kbd></p>
+        <p class="split"><span>Show or hide the widget</span><kbd>${toggleShortcut(isMac)}</kbd></p>
         <p class="split"><span>Switch views in the full widget</span><kbd>${tabKeys}</kbd></p>
         <p class="split"><span>Refresh, settings</span><kbd>${modifier}R ${modifier},</kbd></p>
       </section>

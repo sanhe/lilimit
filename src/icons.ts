@@ -12,4 +12,5 @@ export const COLLAPSE = icon('<path d="M13 6.5H9.5V3M9.5 6.5 13.5 2.5M3 9.5h3.5V
 export const SETTINGS = icon(
   '<path d="M2.5 5h6M12 5h1.5M2.5 11H4M7.5 11h6"/><circle cx="10.2" cy="5" r="1.7"/><circle cx="5.8" cy="11" r="1.7"/>',
 );
+export const HIDE = icon('<path d="M3.5 8h9"/>');
 export const CLOSE = icon('<path d="m4 4 8 8M12 4l-8 8"/>');

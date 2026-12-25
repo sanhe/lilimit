@@ -139,3 +139,8 @@ export function formatModel(model: string): string {
   }
   return model === "codex-auto-review" ? "Auto review" : model;
 }
+
+/** The system-wide shortcut that shows or hides the widget. */
+export function toggleShortcut(isMac: boolean): string {
+  return isMac ? "⇧⌘L" : "Ctrl+Shift+L";
+}

@@ -174,3 +174,15 @@ test("a long title is shortened next to the name in the mini view", () => {
   const settings = { ...SETTINGS, displayMode: "simple" as const };
   assert.match(text({ settings, snapshot: snapshot(antigravity) }), /Antigravity weekly 25% left/);
 });
+
+test("the hide button names the shortcut that brings the widget back", () => {
+  for (const displayMode of ["simple", "full"] as const) {
+    const settings = { ...SETTINGS, displayMode };
+    const hide = (isMac: boolean): string =>
+      /<button[^>]*data-action="hide"[^>]*>/.exec(
+        renderWidget(state({ settings, isMac })).markup,
+      )?.[0] ?? "";
+    assert.match(hide(true), /title="Hide widget \(⇧⌘L\)"/);
+    assert.match(hide(false), /title="Hide widget \(Ctrl\+Shift\+L\)"/);
+  }
+});
