@@ -1,6 +1,10 @@
 // Mirrors of what the Rust backend sends. Field names follow its serde output.
 
-export type ProviderName = "Codex" | "Claude";
+/** Providers that lilimit can sign in to and whose sessions it can count. */
+export type AccountName = "Codex" | "Claude";
+/** Services whose own command-line tool is asked for the limits. */
+export type ServiceName = "Copilot" | "Antigravity";
+export type ProviderName = AccountName | ServiceName;
 export type PeriodName = "today" | "week" | "month";
 export type Tab = "overview" | ProviderName;
 
@@ -11,6 +15,8 @@ export type WidgetSettings = {
   lowPowerMode: "off" | "on" | "automatic";
   hideClaudeRoutines: boolean;
   hideEmail: boolean;
+  copilot: boolean;
+  antigravity: boolean;
   alerts: boolean;
   quotaDisplay: "left" | "used";
   resetDisplay: "countdown" | "clock";
@@ -72,7 +78,7 @@ export type UsageSnapshot = {
 };
 
 export type ProviderAuthStatus = {
-  provider: ProviderName;
+  provider: AccountName;
   cliAvailable: boolean;
   loggedIn: boolean;
   accountEmail: string | null;

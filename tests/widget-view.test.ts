@@ -124,3 +124,31 @@ test("says when older sessions are still being read", () => {
   const done = provider("Codex", { history: history() });
   assert.doesNotMatch(text({ snapshot: snapshot(done) }), /older sessions/);
 });
+
+const COPILOT = provider("Copilot", {
+  usageRows: [
+    row("copilot-chat", "Chat", { percentLeft: 100 }),
+    row("copilot-completions", "Completions", { percentLeft: 89.2, detail: "215 of 2,000" }),
+  ],
+  headlineId: "copilot-completions",
+});
+
+test("a further service appears in both views and as a tab", () => {
+  const all = snapshot(provider("Codex"), provider("Claude"), COPILOT);
+  const mini = text({ settings: { ...SETTINGS, displayMode: "simple" }, snapshot: all });
+  assert.match(mini, /Copilot completions 89% left/);
+  const full = text({ snapshot: all });
+  assert.match(full, /Completions 89% left 215 of 2,000/);
+  assert.match(full, /Chat 100% left/);
+  // Three names and their numbers do not fit beside the overview.
+  assert.match(full, /Overview Codex Claude Copilot/);
+  assert.match(text({ snapshot: all, tab: "Copilot" }), /Completions/);
+});
+
+test("a service that needs setting up says how, without a sign-in button", () => {
+  const message = 'Run "gh auth login" in a terminal to see Copilot.';
+  const copilot = provider("Copilot", { usageRows: [], stale: true, error: message });
+  const markup = renderWidget(state({ snapshot: snapshot(provider("Codex"), copilot) })).markup;
+  assert.match(markup, /gh auth login/);
+  assert.doesNotMatch(markup, /data-action="sign-in"/);
+});

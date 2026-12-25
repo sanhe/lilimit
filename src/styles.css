@@ -1,4 +1,4 @@
-/* Both provider hues were checked against these surfaces for contrast and for
+/* The provider hues were checked against these surfaces for contrast and for
    colour-blind readers. Text never uses them: a mark beside it does. */
 :root {
   --surface: #f3f5f7;
@@ -11,6 +11,8 @@
   --notch: #1a2026;
   --codex: #0089a8;
   --claude: #c4623c;
+  --copilot: #8a4fc0;
+  --antigravity: #6b8500;
   --low: #8a5200;
   --low-mark: #dd9a00;
   --critical: #c22f2f;
@@ -33,6 +35,8 @@
   --notch: #eef2f5;
   --codex: #1ba3c2;
   --claude: #dc7d5a;
+  --copilot: #9a78e0;
+  --antigravity: #86a92f;
   --low: #f0b34d;
   --low-mark: #f0b34d;
   --critical: #ff8a80;
@@ -46,6 +50,14 @@
 
 [data-provider="Claude"] {
   --hue: var(--claude);
+}
+
+[data-provider="Copilot"] {
+  --hue: var(--copilot);
+}
+
+[data-provider="Antigravity"] {
+  --hue: var(--antigravity);
 }
 
 *,
@@ -258,6 +270,8 @@ small {
   position: relative;
   display: grid;
   grid-template-columns: 1fr 1fr;
+  /* As tall as the backend makes the window for each further row. */
+  grid-auto-rows: 100px;
   gap: 0 20px;
   height: 100%;
   padding: 9px 14px 0;
@@ -286,7 +300,11 @@ small {
 }
 
 .gauge h2 .quiet {
+  overflow: hidden;
+  font-size: 11px;
   font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .gauge p {

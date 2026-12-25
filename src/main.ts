@@ -7,22 +7,21 @@ import { bindResizeGrip } from "./resize-grip.ts";
 import { renderSettings, type SettingsState } from "./settings-view.ts";
 import "./styles.css";
 import type {
+  AccountName,
   AlertPermission,
   PeriodName,
   ProviderAuthStatus,
   ProviderLoginResponse,
-  ProviderName,
   ScaleBounds,
   Tab,
   UsageSnapshot,
   WidgetSettings,
 } from "./types.ts";
-import { chartDays, PROVIDERS, seriesOf } from "./usage.ts";
+import { chartDays, seriesOf } from "./usage.ts";
 import { dayReadout, renderWidget, type Readout } from "./widget-view.ts";
 
 const TICK_MS = 30_000;
 const SCALE_STEP = 0.05;
-const TABS: readonly Tab[] = ["overview", ...PROVIDERS];
 
 const root = document.querySelector<HTMLDivElement>("#app");
 if (!root) {
@@ -41,6 +40,8 @@ let settings: WidgetSettings = {
   lowPowerMode: "off",
   hideClaudeRoutines: false,
   hideEmail: false,
+  copilot: false,
+  antigravity: false,
   alerts: false,
   quotaDisplay: "left",
   resetDisplay: "countdown",
@@ -55,7 +56,7 @@ let bounds: ScaleBounds = {
 };
 let snapshot: UsageSnapshot | null = null;
 let accounts: ProviderAuthStatus[] | null = null;
-let signingIn: ProviderName | null = null;
+let signingIn: AccountName | null = null;
 let accountNote: string | null = null;
 let alertNote: string | null = null;
 let problem: string | null = null;
@@ -249,11 +250,14 @@ async function refresh(): Promise<void> {
 function receive(next: UsageSnapshot): void {
   if (snapshot === null || next.revision >= snapshot.revision) {
     snapshot = next;
+    if (!tabs().includes(tab)) {
+      tab = "overview";
+    }
     render();
   }
 }
 
-async function signIn(provider: ProviderName): Promise<void> {
+async function signIn(provider: AccountName): Promise<void> {
   if (signingIn !== null) {
     return;
   }
@@ -329,6 +333,10 @@ function changeScale(direction: number): void {
   void saveSettings({ scale: Math.round(scale * 100) / 100 });
 }
 
+function tabs(): Tab[] {
+  return ["overview", ...(snapshot?.providers ?? []).map((provider) => provider.name)];
+}
+
 function selectTab(next: Tab): void {
   if (settings.displayMode === "full" && snapshot?.status === "ready") {
     tab = next;
@@ -372,7 +380,7 @@ function act(action: string, key: string | undefined, value: string): void {
       render();
       break;
     case "sign-in":
-      void signIn(value as ProviderName);
+      void signIn(value as AccountName);
       break;
     case "allow-keychain":
       void saveSettings({ keychainAccess: "allow" }).then(refresh);
@@ -394,7 +402,12 @@ function act(action: string, key: string | undefined, value: string): void {
       } else if (value === "keychainAccess") {
         const keychainAccess = settings.keychainAccess === "allow" ? "off" : "allow";
         void saveSettings({ keychainAccess });
-      } else if (value === "hideEmail" || value === "hideClaudeRoutines") {
+      } else if (
+        value === "hideEmail" ||
+        value === "hideClaudeRoutines" ||
+        value === "copilot" ||
+        value === "antigravity"
+      ) {
         void saveSettings({ [value]: !settings[value] });
       }
       break;
@@ -432,10 +445,11 @@ function onKeydown(event: KeyboardEvent): void {
     moveChartDay(step);
   } else if (step !== 0 && target.matches('[role="tab"]')) {
     event.preventDefault();
-    selectTab(TABS[(TABS.indexOf(tab) + step + TABS.length) % TABS.length] ?? tab);
+    const all = tabs();
+    selectTab(all[(all.indexOf(tab) + step + all.length) % all.length] ?? tab);
     app.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
   } else if (!isSettingsWindow) {
-    const chosen = TABS[Number(event.key) - 1];
+    const chosen = tabs()[Number(event.key) - 1];
     if (chosen !== undefined) {
       selectTab(chosen);
     }
@@ -465,15 +479,21 @@ function bindInput(): void {
 // Start
 // ---------------------------------------------------------------------------
 
+async function loadBounds(): Promise<void> {
+  bounds = await invoke<ScaleBounds>("get_scale_bounds");
+}
+
 async function start(): Promise<void> {
   bindInput();
   // Listen first, so that nothing sent while the page loads is missed.
   await listen<WidgetSettings>("settings-changed", (event) => {
     settings = event.payload;
     render();
+    // More services make the mini view taller.
+    void loadBounds();
   });
   settings = await invoke<WidgetSettings>("get_widget_settings");
-  bounds = await invoke<ScaleBounds>("get_scale_bounds");
+  await loadBounds();
   render();
 
   if (isSettingsWindow) {

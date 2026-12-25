@@ -22,6 +22,8 @@ export const SETTINGS: WidgetSettings = {
   lowPowerMode: "off",
   hideClaudeRoutines: false,
   hideEmail: false,
+  copilot: false,
+  antigravity: false,
   alerts: false,
   quotaDisplay: "left",
   resetDisplay: "countdown",

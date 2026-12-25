@@ -1,5 +1,6 @@
 import { formatDuration } from "./format.ts";
 import type {
+  AccountName,
   ModelUsage,
   PeriodName,
   PeriodUsage,
@@ -11,7 +12,7 @@ import type {
   WidgetSettings,
 } from "./types.ts";
 
-export const PROVIDERS: readonly ProviderName[] = ["Codex", "Claude"];
+export const ACCOUNTS: readonly AccountName[] = ["Codex", "Claude"];
 export const HISTORY_DAYS = 30;
 
 export type Level = "ok" | "low" | "critical" | "empty";
@@ -90,20 +91,32 @@ export function headlineRow(provider: ProviderUsage): UsageRow | null {
   return rows.find((row) => row.id === provider.headlineId) ?? rows[0] ?? null;
 }
 
-/** The other window that limits the whole account, if there is one. */
+/**
+ * The other window that limits the whole account, if there is one. Where no
+ * window does, the fullest of the rest.
+ */
 export function secondaryRow(provider: ProviderUsage): UsageRow | null {
   const headline = headlineRow(provider);
-  return (
-    provider.usageRows.find(
-      (row) => row.percentLeft !== null && isGeneral(row) && row.id !== headline?.id,
-    ) ?? null
+  if (headline === null) {
+    return null;
+  }
+  const others = provider.usageRows.filter(
+    (row) => row.percentLeft !== null && row.id !== headline.id,
+  );
+  if (isGeneral(headline)) {
+    return others.find(isGeneral) ?? null;
+  }
+  return others.reduce<UsageRow | null>(
+    (tightest, row) =>
+      tightest === null || (row.percentLeft ?? 0) < (tightest.percentLeft ?? 0) ? row : tightest,
+    null,
   );
 }
 
 export type Series = { provider: ProviderName; history: ProviderHistory };
 
 export function seriesOf(providers: ProviderUsage[]): Series[] {
-  return PROVIDERS.flatMap((name) => {
+  return ACCOUNTS.flatMap((name) => {
     const history = providers.find((provider) => provider.name === name)?.history;
     return history ? [{ provider: name, history }] : [];
   });

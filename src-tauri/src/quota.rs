@@ -134,14 +134,15 @@ pub fn headline(rows: &[UsageRow]) -> Option<&UsageRow> {
                 .filter(|row| row.pace.is_some_and(|pace| pace.runs_out_at.is_some()))
                 .min_by_key(|row| row.pace.and_then(|pace| pace.runs_out_at))
         })
-        .or_else(|| {
-            general.iter().min_by(|a, b| {
-                let left = |row: &UsageRow| row.percent_left.unwrap_or(100.0);
-                left(a).total_cmp(&left(b))
-            })
-        })
         .copied()
-        .or_else(|| rows.iter().find(|row| row.percent_left.is_some()))
+        .or_else(|| tightest(general.iter().copied()))
+        .or_else(|| tightest(rows.iter()))
+}
+
+fn tightest<'a>(rows: impl Iterator<Item = &'a UsageRow>) -> Option<&'a UsageRow> {
+    rows.filter_map(|row| Some((row.percent_left?, row)))
+        .min_by(|(a, _), (b, _)| a.total_cmp(b))
+        .map(|(_, row)| row)
 }
 
 /// `in 2d 4h`, `in 45m`, `now`.
