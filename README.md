@@ -1,6 +1,11 @@
 # lilimit
 
-lilimit is a tiny Tauri 2 desktop widget for Codex and Claude usage.
+lilimit is a tiny Tauri 2 desktop widget for Codex and Claude usage on macOS and Ubuntu. It shows:
+
+- how much of each limit is left, when it resets, and whether you are on pace to run out before that
+- saved limit resets, credits, and extra usage when an account has them
+- what your tokens would cost at API prices today and over 7 and 30 days, per day and per model
+- optional alerts when a limit runs low, may run out early, or resets
 
 By default, lilimit refreshes its own local snapshot: local CLI credentials are read from disk, usage APIs are called, and the result is written to lilimit's config directory.
 
@@ -8,16 +13,18 @@ It does not integrate Hermes, does not import browser cookies, and does not scra
 
 ## Local data sources
 
-For token and cost history, lilimit reads local data that already exists on disk:
+For token and cost history, lilimit reads the session logs that the command-line tools already keep:
 
-- For Codex, it incrementally scans Codex CLI session logs in `~/.codex/sessions` (honoring `CODEX_HOME`) with a bounded per-refresh work budget.
-- For Claude, it scans Claude Code transcripts under the active Claude profile's `projects` directory.
+- For Codex: `~/.codex/sessions` and `~/.codex/archived_sessions`, including compressed `.jsonl.zst` sessions (honoring `CODEX_HOME`).
+- For Claude: Claude Code transcripts under the active Claude profile's `projects` directory.
+
+The first scan covers 30 days and can take a few minutes with many logs; the widget shows how far it is. After that only new lines are read. Costs are estimates at public API prices, not what your plan bills. A sum that contains a model without a known price is marked with `≥`.
 
 Codex credentials are read-only from `~/.codex/auth.json` (honoring `CODEX_HOME`). ChatGPT OAuth and Codex personal access tokens are supported. lilimit never refreshes or rewrites this CLI-owned file; if credentials expire, use the settings sign-in action or run `codex login`.
 
 Claude credentials are read from the active Claude profile's `.credentials.json`, or from the `LILIMIT_CLAUDE_OAUTH_TOKEN` environment variable if set. `CLAUDE_CONFIG_DIR` and `CLAUDE_SECURESTORAGE_CONFIG_DIR` follow Claude Code's profile rules. lilimit never refreshes or rewrites Claude credentials; when they expire, run `claude auth login --claudeai`.
 
-The Accounts section in settings can start the official browser login flows for both providers. lilimit runs `codex login` for ChatGPT/Codex and `claude auth login --claudeai` for a Claude subscription, then immediately fetches account and usage information from the providers' usage APIs. Login URLs, codes, and tokens are never returned to the webview or written to lilimit logs.
+The Accounts section in settings can start the official browser login flows for both providers. lilimit runs `codex login` for ChatGPT/Codex and `claude auth login --claudeai` for a Claude subscription, then immediately fetches account and usage information from the providers' usage APIs. To show saved Claude resets, lilimit asks the installed `claude` for its version, because the usage API offers them only to recent versions. Login URLs, codes, and tokens are never returned to the webview or written to lilimit logs.
 
 ## Data file
 
@@ -32,6 +39,8 @@ lilimit collected snapshot on Ubuntu Linux:
 ```sh
 ~/.config/lilimit/collected_snapshot.json
 ```
+
+The `history` directory next to it holds token counts per day and model, so that logs are not read twice. It contains no prompts, file paths, or session names. Deleting it is safe; lilimit reads the logs again.
 
 ## Widget settings
 
@@ -49,24 +58,28 @@ Ubuntu Linux:
 ~/.config/lilimit/settings.json
 ```
 
-The in-widget settings button lets you choose:
+The settings window lets you choose:
 
-- Accounts: inspect Codex and Claude sign-in state, sign in, or re-authenticate through the installed official CLI
-- Display mode: `Simple` or `Full`
-- Background: `Dark` or `Light`
-- Keychain: `Off` or `Allow`
-- Low power: `Off`, `On`, or `Auto` (Auto follows macOS Low Power Mode; other platforms treat Auto as off)
-- Daily Routines: show or hide Claude's optional quota row
-- Toolbar: `Bars` or `Text`
-- Scale: `80%` to `200%` (stepper in 10% steps, or drag the widget's corner grip)
+- Accounts: see who is signed in and sign in through the official command-line tools; on macOS, allow reading Claude Code's sign-in from the Keychain
+- View: `Mini` or `Full`
+- Zoom: `80%` to `200%`, or drag the widget's corner
+- Theme: `System`, `Light`, or `Dark`
+- Menu bar (Tray on Linux): `Bars` or `Text`
+- Limits: show what is `Left` or `Used`
+- Reset time: `Countdown` or `Clock`
+- Hide Claude routines, hide email addresses
+- Alerts: off by default
+- Save energy: `Off`, `On`, or on macOS `Auto`, which follows Low Power Mode
 
-`Simple` keeps the small 280x140 Codex + Claude overview, showing each provider's first available usage row and an explicit placeholder when one has no data. `Full` adds a CodexBar-style overview with the first two provider-specific rows, plus separate Codex and Claude tabs for reset text, token/cost totals, credits when present, and recent daily usage bars. The last reported window position is saved automatically and restored on the next launch.
+`Mini` is a 280x140 gauge per provider. It shows the window that stops you first, for example the weekly one when it runs out before the session does. `Full` has an overview, a tab per provider with every window, and the cost history. In both, the notch on a meter marks where the limit would be if you used it evenly.
 
-`Scale` grows or shrinks the whole widget — window, fonts, meters, and charts together — which is handy when the default size is too small on high-resolution Ubuntu displays. It resizes the window and applies a matching webview zoom, so the layout stays sharp. You can step the scale from settings, or drag the resize grip in the widget's bottom-right corner to size it directly — the window and its contents grow together. The effective scale is capped to the monitor work area so the widget never grows past the visible screen, and the settings window itself stays at native size. Webview zoom needs macOS 11+ (Linux is fine); on older macOS the window only resizes.
+Zoom scales the window and its contents together, so the layout stays sharp. It is capped to the monitor's work area, and the settings window keeps its size. The position of the widget is saved and restored on the next launch.
 
 Keychain access is off by default. On macOS, `Allow` lets lilimit try a short, explicit read of Claude Code's `Claude Code-credentials` Keychain item if the active profile's `.credentials.json` is missing. This is not Chrome cookie access. Ubuntu builds ignore macOS Keychain reads.
 
-Low Power Mode is off by default. When effective, automatic collection uses a 30-minute cadence instead of 5 minutes; manual refreshes still run immediately. Claude rate-limit backoff remains in force.
+Limits are read every 5 minutes, or every 30 minutes while energy saving is in effect, and shortly after a window resets. A manual refresh runs at once. Claude rate-limit backoff remains in force.
+
+Alerts come at 20% and 5% left, when a limit is reached or may run out early, and when a limit that ran low resets. macOS asks for permission once. Ubuntu needs `notify-send` from `libnotify-bin`, which the `.deb` installs.
 
 Claude retry/backoff state is stored locally as `collector_state.json` next to `settings.json` and `collected_snapshot.json`.
 
@@ -184,7 +197,7 @@ pnpm tauri build --bundles deb,appimage
 
 The generated artifacts are written under `src-tauri/target/release/bundle/deb` and `src-tauri/target/release/bundle/appimage`.
 
-The `release-linux` GitHub Actions workflow builds these artifacts on Ubuntu 22.04, uploads them to the workflow run as `lilimit-ubuntu-packages`, and attaches them to a draft GitHub release. Push a tag like `lilimit-v0.1.5`, then run the `release-macos` workflow on the same tag. Publish the draft after checking both platforms.
+The `release-linux` GitHub Actions workflow builds these artifacts on Ubuntu 22.04, uploads them to the workflow run as `lilimit-ubuntu-packages`, and attaches them to a draft GitHub release. Push a tag like `lilimit-v0.2.0`, then run the `release-macos` workflow on the same tag. Publish the draft after checking both platforms.
 
 The same Makefile shortcuts work on Ubuntu:
 
@@ -210,10 +223,8 @@ The `release-macos` GitHub Actions workflow builds one universal DMG for Apple S
 ## Notes
 
 - The window is frameless, non-resizable, and always on top where the OS/window manager supports it.
-- Simple mode is 280x140. Full mode is 360x560 so detailed usage rows have room to breathe.
-- macOS shows a lilimit status item in the menu bar. The toolbar display can be compact bars or text like `Codex 29%  Claude 58%`; otherwise it falls back to the lilimit icon. Use the status item to show, hide, or quit the widget.
-- Press `Cmd+Shift+L` on macOS or `Ctrl+Shift+L` on Linux to show or hide the widget.
-- lilimit refreshes `collected_snapshot.json` at most every 5 minutes normally or every 30 minutes in effective Low Power Mode.
+- The menu bar or tray item shows compact bars or text like `Codex 71%  Claude 42%`. Its menu lists the current limits and can show or hide the widget, refresh, open settings, or quit.
+- Press `Cmd+Shift+L` on macOS or `Ctrl+Shift+L` on Linux to show or hide the widget. In the widget, `1`, `2`, and `3` switch tabs, `Cmd/Ctrl+R` refreshes, and `Cmd/Ctrl+,` opens settings.
 - Codex usage is read from ChatGPT OAuth or personal-access-token credentials in `~/.codex/auth.json` and fetched from the ChatGPT usage endpoint. API-key-only Codex auth cannot read these usage stats.
 - Claude usage is read from the active profile's `.credentials.json` and fetched from Anthropic's OAuth usage endpoint. On macOS, optional Keychain access can read Claude Code's credential item when explicitly enabled. Claude Code owns these credentials, so lilimit does not refresh expired Claude OAuth tokens directly; use the settings sign-in action or run `claude auth login --claudeai` to re-authenticate. Claude refreshes are rate-limited to 5 minutes, and Anthropic `429` responses use exponential backoff while keeping the last successful Claude data visible as stale.
 - Browser cookie import and Chrome Keychain cookie decryption are intentionally not implemented; lilimit uses local CLI OAuth credentials instead.
@@ -221,8 +232,8 @@ The `release-macos` GitHub Actions workflow builds one universal DMG for Apple S
 - Always-on-top behavior is compositor-dependent on Ubuntu. GNOME on X11 usually honors it more consistently than GNOME on Wayland.
 - Global shortcut behavior is compositor-dependent on Ubuntu. GNOME Wayland may restrict app-managed global shortcuts.
 - Restoring a saved position is also compositor-dependent on Ubuntu Wayland; macOS and GNOME X11 are generally more predictable.
-- Tray/status icons and tray text on Ubuntu GNOME are desktop-extension/session dependent. GNOME Wayland may require AppIndicator-style support for the icon to appear, and may not show the compact text title even when lilimit updates it. Toolbar bars are rendered as an icon and are usually more portable than tray text.
+- Tray/status icons and tray text on Ubuntu GNOME are desktop-extension/session dependent. GNOME Wayland may require AppIndicator-style support for the icon to appear, and may not show the compact text title even when lilimit updates it. The bars are rendered as an icon and are usually more portable than tray text.
 - The window uses an opaque compact background because transparent frameless windows are less reliable across Linux desktop environments.
-- The widget polls every 5 minutes; the collector's effective cadence can be 30 minutes in Low Power Mode. Provider errors preserve the last usable snapshot as stale when safe.
-- Missing collector output shows `No usage data yet` with the expected platform path. Invalid JSON is reported inside the widget.
+- When a provider cannot be read, the last numbers stay visible with their age and the reason.
+- The limit windows, pace, saved resets, alerts, and price tables follow [CodexBar](https://github.com/steipete/CodexBar) (MIT).
 - Hermes integration is intentionally not implemented yet.

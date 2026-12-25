@@ -1,7 +1,7 @@
 {
   "name": "lilimit",
   "private": true,
-  "version": "0.1.5",
+  "version": "0.2.0",
   "type": "module",
   "packageManager": "pnpm@10.28.0",
   "scripts": {
@@ -10,7 +10,8 @@
     "dev:frontend": "vite --host 127.0.0.1 --port 1420",
     "build": "pnpm typecheck && vite build",
     "tauri:build": "tauri build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0"
