@@ -215,7 +215,7 @@ function renderGauge(provider: ProviderUsage, state: WidgetState): Html {
   const pace = paceNote(row, state.now);
   const second = secondaryRow(provider);
   return html`<section class="gauge" data-provider="${provider.name}" data-level="${levelOf(row.percentLeft)}">
-    <h2 class="split">${provider.name} <span class="quiet" title="${row.title}">${row.title.toLowerCase()}</span></h2>
+    <h2 class="split">${provider.name} <span class="quiet" title="${row.title}">${gaugeLabel(row.title)}</span></h2>
     <p class="gauge-value"><strong>${shownPercent(row.percentLeft, quotaDisplay)}%</strong> ${quotaDisplay}</p>
     ${renderMeter(row, state)}
     <p>${formatReset(row.resetsAt, resetDisplay, state.now)}</p>
@@ -267,6 +267,12 @@ function renderUpdate({ version, phase, error, canInstall }: UpdateStatus): Html
     <p>${error ?? `lilimit ${version} is available.`}</p>
     <button type="button" class="button" data-action="${byHand ? "open-releases" : "install-update"}"${isInstalling && html` disabled`}>${isInstalling ? "Installing" : byHand ? "Download it" : "Install and restart"}</button>
   </div>`;
+}
+
+/** What fits next to the name. The whole title is in the tooltip. */
+function gaugeLabel(title: string): string {
+  const label = title.toLowerCase();
+  return label.length > 12 ? label.slice(label.lastIndexOf(" ") + 1) : label;
 }
 
 function renderTab(tab: Tab, provider: ProviderUsage | null, state: WidgetState): Html {

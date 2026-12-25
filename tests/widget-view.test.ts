@@ -167,3 +167,10 @@ test("the full view offers an update that was found", () => {
   const packaged = { ...update, version: "1.3.0", canInstall: false };
   assert.match(text({ update: packaged }), /available\. Download it/);
 });
+
+test("a long title is shortened next to the name in the mini view", () => {
+  const usageRows = [row("antigravity-3p-weekly", "Claude and GPT weekly", { percentLeft: 25 })];
+  const antigravity = provider("Antigravity", { usageRows, headlineId: "antigravity-3p-weekly" });
+  const settings = { ...SETTINGS, displayMode: "simple" as const };
+  assert.match(text({ settings, snapshot: snapshot(antigravity) }), /Antigravity weekly 25% left/);
+});

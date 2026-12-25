@@ -1,6 +1,13 @@
 # lilimit
 
-lilimit is a tiny Tauri 2 desktop widget for Codex and Claude usage on macOS and Ubuntu. It shows:
+lilimit is a tiny Tauri 2 desktop widget for Codex and Claude usage on macOS and Ubuntu. It can also show the limits of GitHub Copilot and Antigravity.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/widget-dark.png">
+  <img src="docs/widget-light.png" alt="The mini view with two and with four services, the overview with limits and costs, and the Claude tab. The numbers are examples.">
+</picture>
+
+It shows:
 
 - how much of each limit is left, when it resets, and whether you are on pace to run out before that
 - saved limit resets, credits, and extra usage when an account has them
@@ -25,6 +32,23 @@ Codex credentials are read-only from `~/.codex/auth.json` (honoring `CODEX_HOME`
 Claude credentials are read from the active Claude profile's `.credentials.json`, or from the `LILIMIT_CLAUDE_OAUTH_TOKEN` environment variable if set. `CLAUDE_CONFIG_DIR` and `CLAUDE_SECURESTORAGE_CONFIG_DIR` follow Claude Code's profile rules. lilimit never refreshes or rewrites Claude credentials; when they expire, run `claude auth login --claudeai`.
 
 The Accounts section in settings can start the official browser login flows for both providers. lilimit runs `codex login` for ChatGPT/Codex and `claude auth login --claudeai` for a Claude subscription, then immediately fetches account and usage information from the providers' usage APIs. To show saved Claude resets, lilimit asks the installed `claude` for its version, because the usage API offers them only to recent versions. Login URLs, codes, and tokens are never returned to the webview or written to lilimit logs.
+
+## Other services
+
+These are off until you turn them on in settings. lilimit asks the command-line tool of the service, so it never sees that sign-in:
+
+| Service | What lilimit runs | Sign in first with |
+| --- | --- | --- |
+| GitHub Copilot | `gh api copilot_internal/user` | `gh auth login` |
+| Antigravity | `agy usage --json`, from version 1.5.22 on | `agy login` |
+
+Copilot shows premium requests, chat, and completions, as far as your plan limits them. GitHub does not document this address, so it may change. lilimit does not start a sign-in for these services, and it keeps their tools from opening a browser.
+
+## What lilimit connects to
+
+- OpenAI and Anthropic, for the limits of the accounts you are signed in to
+- GitHub and Google, through `gh` and `agy`, only if you turn these services on
+- GitHub, once a day, to look for a newer lilimit, unless you turn that off. Builds without an update key never do this.
 
 ## Data file
 
@@ -61,6 +85,7 @@ Ubuntu Linux:
 The settings window lets you choose:
 
 - Accounts: see who is signed in and sign in through the official command-line tools; on macOS, allow reading Claude Code's sign-in from the Keychain
+- More services: GitHub Copilot and Antigravity, both off by default
 - View: `Mini` or `Full`
 - Zoom: `80%` to `200%`, or drag the widget's corner
 - Theme: `System`, `Light`, or `Dark`
@@ -70,8 +95,9 @@ The settings window lets you choose:
 - Hide Claude routines, hide email addresses
 - Alerts: off by default
 - Save energy: `Off`, `On`, or on macOS `Auto`, which follows Low Power Mode
+- Look for updates: once a day, in builds that can be updated
 
-`Mini` is a 280x140 gauge per provider. It shows the window that stops you first, for example the weekly one when it runs out before the session does. `Full` has an overview, a tab per provider with every window, and the cost history. In both, the notch on a meter marks where the limit would be if you used it evenly.
+`Mini` has a gauge per provider, at 280x140 for two of them and 280x240 for three or four. It shows the window that stops you first, for example the weekly one when it runs out before the session does. `Full` has an overview, a tab per provider with every window, and the cost history. In both, the notch on a meter marks where the limit would be if you used it evenly.
 
 Zoom scales the window and its contents together, so the layout stays sharp. It is capped to the monitor's work area, and the settings window keeps its size. The position of the widget is saved and restored on the next launch.
 
@@ -80,6 +106,8 @@ Keychain access is off by default. On macOS, `Allow` lets lilimit try a short, e
 Limits are read every 5 minutes, or every 30 minutes while energy saving is in effect, and shortly after a window resets. A manual refresh runs at once. Claude rate-limit backoff remains in force.
 
 Alerts come at 20% and 5% left, when a limit is reached or may run out early, and when a limit that ran low resets. macOS asks for permission once. Ubuntu needs `notify-send` from `libnotify-bin`, which the `.deb` installs.
+
+When a newer release is found, the full view, the settings, and the tray menu offer it. Nothing is installed until you choose to. The macOS app and the AppImage then replace themselves and restart; with the `.deb`, lilimit opens the release page. An update is accepted only if it is signed with lilimit's own key for exactly the announced version.
 
 Claude retry/backoff state is stored locally as `collector_state.json` next to `settings.json` and `collected_snapshot.json`.
 
@@ -197,7 +225,7 @@ pnpm tauri build --bundles deb,appimage
 
 The generated artifacts are written under `src-tauri/target/release/bundle/deb` and `src-tauri/target/release/bundle/appimage`.
 
-The `release-linux` GitHub Actions workflow builds these artifacts on Ubuntu 22.04, uploads them to the workflow run as `lilimit-ubuntu-packages`, and attaches them to a draft GitHub release. Push a tag like `lilimit-v0.2.0`, then run the `release-macos` workflow on the same tag. Publish the draft after checking both platforms.
+The `release-linux` GitHub Actions workflow builds these artifacts on Ubuntu 22.04, uploads them to the workflow run as `lilimit-ubuntu-packages`, and attaches them to a draft GitHub release. See [Releases](#releases).
 
 The same Makefile shortcuts work on Ubuntu:
 
@@ -218,13 +246,41 @@ pnpm install
 pnpm tauri build --bundles dmg
 ```
 
-The `release-macos` GitHub Actions workflow builds one universal DMG for Apple Silicon and Intel, uploads it as `lilimit-macos-packages`, and attaches it to the draft created by `release-linux`. Repository releases use ad-hoc signing until Apple Developer signing and notarization credentials are configured, so macOS may require **Open Anyway** on first launch.
+The `release-macos` GitHub Actions workflow builds one universal DMG for Apple Silicon and Intel, uploads it as `lilimit-macos-packages`, and attaches it to the draft created by `release-linux`. Until the Apple secrets below are set, releases are signed ad hoc, so macOS may require **Open Anyway** on first launch.
+
+## Releases
+
+Push a tag like `lilimit-v0.2.0`, wait for `release-linux`, then run the `release-macos` workflow on the same tag. Publish the draft after checking both platforms. Two things are optional and switch on by themselves once their keys exist.
+
+### Updates
+
+Create a key pair once and keep the private key and its password in a safe place. If they are lost, installed copies can no longer be updated.
+
+```sh
+pnpm tauri signer generate -w ~/.tauri/lilimit.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/lilimit.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+```
+
+Then put the content of `~/.tauri/lilimit.key.pub` into `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`. Releases built after that carry signed updates and a `latest.json`. Copies installed before that have no key and need one more manual download.
+
+### Notarization
+
+This needs a paid Apple Developer account. Export a **Developer ID Application** certificate as a `.p12` file, create an App Store Connect API key with the Developer role, and set all five secrets:
+
+| Secret | Value |
+| --- | --- |
+| `APPLE_CERTIFICATE` | the `.p12` file in Base64: `base64 -i certificate.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | the password of the `.p12` file |
+| `APPLE_API_ISSUER` | the issuer ID of the API key |
+| `APPLE_API_KEY` | the key ID |
+| `APPLE_API_KEY_P8` | the content of the `.p8` file |
 
 ## Notes
 
 - The window is frameless, non-resizable, and always on top where the OS/window manager supports it.
 - The menu bar or tray item shows compact bars or text like `Codex 71%  Claude 42%`. Its menu lists the current limits and can show or hide the widget, refresh, open settings, or quit.
-- Press `Cmd+Shift+L` on macOS or `Ctrl+Shift+L` on Linux to show or hide the widget. In the widget, `1`, `2`, and `3` switch tabs, `Cmd/Ctrl+R` refreshes, and `Cmd/Ctrl+,` opens settings.
+- Press `Cmd+Shift+L` on macOS or `Ctrl+Shift+L` on Linux to show or hide the widget. In the widget, the number keys switch tabs, `Cmd/Ctrl+R` refreshes, and `Cmd/Ctrl+,` opens settings.
 - Codex usage is read from ChatGPT OAuth or personal-access-token credentials in `~/.codex/auth.json` and fetched from the ChatGPT usage endpoint. API-key-only Codex auth cannot read these usage stats.
 - Claude usage is read from the active profile's `.credentials.json` and fetched from Anthropic's OAuth usage endpoint. On macOS, optional Keychain access can read Claude Code's credential item when explicitly enabled. Claude Code owns these credentials, so lilimit does not refresh expired Claude OAuth tokens directly; use the settings sign-in action or run `claude auth login --claudeai` to re-authenticate. Claude refreshes are rate-limited to 5 minutes, and Anthropic `429` responses use exponential backoff while keeping the last successful Claude data visible as stale.
 - Browser cookie import and Chrome Keychain cookie decryption are intentionally not implemented; lilimit uses local CLI OAuth credentials instead.

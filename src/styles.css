@@ -299,6 +299,10 @@ small {
   min-width: 0;
 }
 
+.gauge h2 {
+  gap: 6px;
+}
+
 .gauge h2 .quiet {
   overflow: hidden;
   font-size: 11px;
