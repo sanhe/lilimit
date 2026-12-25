@@ -10,7 +10,8 @@
     "dev:frontend": "vite --host 127.0.0.1 --port 1420",
     "build": "pnpm typecheck && vite build",
     "tauri:build": "tauri build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0"

@@ -1,4 +1,4 @@
-.PHONY: install dev tauri-dev typecheck rust-fmt-check rust-clippy rust-check rust-build rust-test secret-scan check ci analyze build tauri-build clean
+.PHONY: install dev tauri-dev typecheck frontend-test rust-fmt-check rust-clippy rust-check rust-build rust-test secret-scan check ci analyze build tauri-build clean
 
 install:
 	pnpm install
@@ -10,6 +10,9 @@ tauri-dev:
 
 typecheck:
 	pnpm typecheck
+
+frontend-test:
+	pnpm test
 
 rust-fmt-check:
 	cd src-tauri && cargo fmt --check
@@ -33,9 +36,9 @@ secret-scan:
 	fi
 	gitleaks git --config .gitleaks.toml --redact --log-opts="--all" .
 
-check: typecheck rust-check rust-test
+check: typecheck frontend-test rust-check rust-test
 
-ci: build rust-fmt-check rust-clippy rust-check rust-build rust-test
+ci: build frontend-test rust-fmt-check rust-clippy rust-check rust-build rust-test
 
 analyze: ci secret-scan
 

@@ -1,20 +1,62 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renderSettingsHeader } from "../src/settings-view.ts";
+import { renderSettings, type SettingsState } from "../src/settings-view.ts";
+import { SETTINGS } from "./fixtures.ts";
 
-test("settings header owns its close control and shows the application version", () => {
-  const header = renderSettingsHeader("0.1.3");
+function markup(values: Partial<SettingsState> = {}): string {
+  return renderSettings({
+    settings: SETTINGS,
+    minScale: 0.75,
+    maxScale: 2,
+    version: "1.2.3",
+    isMac: true,
+    accounts: null,
+    signingIn: null,
+    accountNote: null,
+    alertNote: null,
+    problem: null,
+    ...values,
+  }).markup;
+}
 
-  assert.match(header, /data-tauri-drag-region/);
-  assert.match(header, /class="icon-button settings-close-button close-settings-button"/);
-  assert.match(header, /aria-label="Close settings"/);
-  assert.match(header, /Version 0\.1\.3/);
+test("shows the version and one close button", () => {
+  assert.match(markup(), /Version 1\.2\.3/);
+  assert.equal(markup().match(/data-action="close-settings"/g)?.length, 1);
+  assert.match(markup({ version: "<script>" }), /Version &lt;script&gt;/);
 });
 
-test("settings version is escaped before rendering", () => {
-  const header = renderSettingsHeader('<script>alert("x")</script>');
+test("marks the chosen values", () => {
+  const settings = { ...SETTINGS, background: "dark" as const, alerts: true };
+  assert.match(
+    markup({ settings }),
+    /data-key="background" data-value="dark" aria-pressed="true"/,
+  );
+  assert.match(markup({ settings }), /data-value="alerts" aria-checked="true"/);
+  assert.match(markup(), /data-value="alerts" aria-checked="false"/);
+});
 
-  assert.doesNotMatch(header, /<script>/);
-  assert.match(header, /&lt;script&gt;alert\(&quot;x&quot;\)&lt;\/script&gt;/);
+test("offers only what the system supports", () => {
+  assert.match(markup(), /Keychain/);
+  assert.match(markup(), /data-value="automatic"/);
+  assert.doesNotMatch(markup({ isMac: false }), /Keychain/);
+  assert.doesNotMatch(markup({ isMac: false }), /data-value="automatic"/);
+});
+
+test("disables sign-in without the command-line tool and zoom at its limits", () => {
+  const accounts = [
+    {
+      provider: "Codex" as const,
+      cliAvailable: false,
+      loggedIn: false,
+      accountEmail: null,
+      planText: null,
+      detail: "Codex CLI not found",
+    },
+  ];
+  assert.match(markup({ accounts }), /data-action="sign-in" data-value="Codex" disabled/);
+  assert.match(
+    markup({ settings: { ...SETTINGS, scale: 2 } }),
+    /data-value="1" aria-label="Larger" disabled/,
+  );
 });

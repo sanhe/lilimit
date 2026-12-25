@@ -25,8 +25,8 @@
       {
         "label": "settings",
         "title": "lilimit settings",
-        "width": 320,
-        "height": 620,
+        "width": 360,
+        "height": 640,
         "decorations": false,
         "resizable": false,
         "alwaysOnTop": true,
@@ -50,6 +50,11 @@
       "icons/icon.icns",
       "icons/icon.png"
     ],
+    "linux": {
+      "deb": {
+        "depends": ["libnotify-bin"]
+      }
+    },
     "macOS": {
       "minimumSystemVersion": "11.0"
     }

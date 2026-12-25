@@ -1,18 +1,24 @@
+mod alerts;
+mod history;
+mod notify;
+mod pricing;
+mod quota;
+
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::HashSet,
     env, fs,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
-use chrono::{DateTime, Days, Local, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
@@ -26,33 +32,48 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::ShortcutState;
 
+use alerts::AlertState;
+use history::{HistoryRoots, HistoryStore, ProviderHistory};
+use notify::AlertPermission;
+use quota::{countdown, headline, SavedResets, UsageRow};
+
 const TOGGLE_WIDGET_ID: &str = "toggle_widget";
+const SHOW_WIDGET_ID: &str = "show_widget";
+const REFRESH_ID: &str = "refresh";
+const SETTINGS_ID: &str = "settings";
 const QUIT_ID: &str = "quit";
 const TRAY_ID: &str = "lilimit";
 const TOGGLE_SHORTCUT: &str = "CommandOrControl+Shift+L";
 const SETTINGS_FILE: &str = "settings.json";
 const COLLECTED_USAGE_FILE: &str = "collected_snapshot.json";
 const COLLECTOR_STATE_FILE: &str = "collector_state.json";
+const HISTORY_DIR: &str = "history";
 const SIMPLE_WIDTH: f64 = 280.0;
 const SIMPLE_HEIGHT: f64 = 140.0;
 const FULL_WIDTH: f64 = 360.0;
-const FULL_HEIGHT: f64 = 560.0;
+const FULL_HEIGHT: f64 = 600.0;
+#[cfg(target_os = "macos")]
+const WINDOW_CORNER_RADIUS: f64 = 12.0;
 const MIN_SCALE: f64 = 0.8;
 const MAX_SCALE: f64 = 2.0;
 const DEFAULT_SCALE: f64 = 1.0;
 const COLLECTION_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LOW_POWER_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
-static INITIAL_COLLECTION: AtomicBool = AtomicBool::new(true);
-// The widget polls at the same 5-minute period, but updatedAt is stamped when
-// a collection *finishes*, so each tick would find a snapshot a few seconds
-// younger than the full window and skip every other collection (an effective
-// 10-minute cadence). Treat a snapshot within this tolerance of expiring as
-// stale so one poll tick can't slide past the cache window.
+/// How often lilimit checks whether a refresh is due. Comparing clock times
+/// this often also catches up soon after the computer wakes from sleep.
+const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Shortest pause before a refresh that is only due because a window reset.
+const RESET_REFRESH_DELAY: Duration = Duration::from_secs(2 * 60);
+/// `updated_at` is stamped when a collection finishes, a few seconds after it
+/// became due. Without some tolerance the next one would find that reading a
+/// little too young and skip it.
 const COLLECTION_FRESHNESS_TOLERANCE: Duration = Duration::from_secs(45);
 const WINDOW_POSITION_FLUSH_DELAY: Duration = Duration::from_millis(500);
 const CLAUDE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LOCAL_HISTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
-const CODEX_LOCAL_SCAN_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Longest stretch of reading logs before the numbers so far are shown.
+const HISTORY_PASS_BUDGET: Duration = Duration::from_secs(3);
+const HISTORY_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 const CLAUDE_RATE_LIMIT_BASE_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const CLAUDE_RATE_LIMIT_MAX_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 const CLAUDE_WEEK_MINUTES: f64 = 7.0 * 24.0 * 60.0;
@@ -63,31 +84,15 @@ const LINUX_BUNDLED_CODEX_CLI: &str = "/usr/lib/chatgpt/resources/codex";
 const CODEX_DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const CODEX_PAT_WHOAMI_URL: &str =
     "https://auth.openai.com/api/accounts/v1/user-auth-credential/whoami";
+const CODEX_RESET_CREDITS_TIMEOUT: Duration = Duration::from_secs(4);
 const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// More saved resets than this means the response is not what it seems.
+const MAX_SAVED_RESETS: u32 = 50;
 const CLAUDE_OAUTH_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 #[cfg(target_os = "macos")]
 const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 #[cfg(target_os = "macos")]
 const CLAUDE_KEYCHAIN_READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Debug, Clone, Copy)]
-enum SnapshotSource {
-    LilimitCollected,
-}
-
-impl SnapshotSource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::LilimitCollected => "lilimitCollected",
-        }
-    }
-}
-
-#[derive(Debug)]
-struct SnapshotCandidate {
-    path: PathBuf,
-    source: SnapshotSource,
-}
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -103,12 +108,13 @@ fn default_display_mode() -> DisplayMode {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum WidgetBackground {
+    Auto,
     Dark,
     Light,
 }
 
 fn default_background() -> WidgetBackground {
-    WidgetBackground::Dark
+    WidgetBackground::Auto
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -145,6 +151,39 @@ fn default_toolbar_display() -> ToolbarDisplay {
     ToolbarDisplay::Bars
 }
 
+/// Whether percentages count what is left or what is used.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum QuotaDisplay {
+    #[default]
+    Left,
+    Used,
+}
+
+impl QuotaDisplay {
+    fn percent(self, percent_left: f64) -> f64 {
+        match self {
+            Self::Left => percent_left,
+            Self::Used => 100.0 - percent_left,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Used => "used",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum ResetDisplay {
+    #[default]
+    Countdown,
+    Clock,
+}
+
 fn default_scale() -> f64 {
     DEFAULT_SCALE
 }
@@ -169,6 +208,14 @@ struct WidgetSettings {
     low_power_mode: LowPowerMode,
     #[serde(default)]
     hide_claude_routines: bool,
+    #[serde(default)]
+    hide_email: bool,
+    #[serde(default)]
+    alerts: bool,
+    #[serde(default)]
+    quota_display: QuotaDisplay,
+    #[serde(default)]
+    reset_display: ResetDisplay,
     #[serde(default = "default_toolbar_display")]
     toolbar_display: ToolbarDisplay,
     // UI scale factor applied as native webview zoom plus a matching window
@@ -184,10 +231,14 @@ impl Default for WidgetSettings {
     fn default() -> Self {
         Self {
             display_mode: DisplayMode::Simple,
-            background: WidgetBackground::Dark,
+            background: WidgetBackground::Auto,
             keychain_access: KeychainAccess::Off,
             low_power_mode: LowPowerMode::Off,
             hide_claude_routines: false,
+            hide_email: false,
+            alerts: false,
+            quota_display: QuotaDisplay::Left,
+            reset_display: ResetDisplay::Countdown,
             toolbar_display: ToolbarDisplay::Bars,
             scale: DEFAULT_SCALE,
             window_position: None,
@@ -195,53 +246,7 @@ impl Default for WidgetSettings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UsageRow {
-    id: String,
-    title: String,
-    #[serde(default)]
-    percent_left: Option<f64>,
-    #[serde(default)]
-    reset_text: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TokenUsageSummary {
-    #[serde(default, rename = "sessionCostUSD")]
-    session_cost_usd: Option<f64>,
-    #[serde(default)]
-    session_tokens: Option<i64>,
-    #[serde(default, rename = "last30DaysCostUSD")]
-    last30_days_cost_usd: Option<f64>,
-    #[serde(default)]
-    last30_days_tokens: Option<i64>,
-    #[serde(default)]
-    top_model: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DailyUsagePoint {
-    day_key: String,
-    #[serde(default)]
-    total_tokens: Option<i64>,
-    #[serde(default, rename = "costUSD")]
-    cost_usd: Option<f64>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RateWindowDetail {
-    used_percent: Option<f64>,
-    percent_left: Option<f64>,
-    window_minutes: Option<f64>,
-    resets_at: Option<String>,
-    reset_description: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderUsage {
     name: String,
@@ -249,34 +254,42 @@ struct ProviderUsage {
     account_email: Option<String>,
     #[serde(default)]
     plan_text: Option<String>,
-    #[serde(default)]
-    session_left_percent: Option<f64>,
-    #[serde(default)]
-    weekly_left_percent: Option<f64>,
-    #[serde(default)]
-    reset_text: String,
+    /// When the quota was read. Stays behind while a refresh keeps failing.
     #[serde(default)]
     updated_at: Option<String>,
     #[serde(default)]
     usage_rows: Vec<UsageRow>,
+    /// The row that stands for the provider where there is room for one.
     #[serde(default)]
-    primary: Option<RateWindowDetail>,
-    #[serde(default)]
-    secondary: Option<RateWindowDetail>,
-    #[serde(default)]
-    tertiary: Option<RateWindowDetail>,
+    headline_id: Option<String>,
     #[serde(default)]
     credits_remaining: Option<f64>,
     #[serde(default)]
-    code_review_remaining_percent: Option<f64>,
+    saved_resets: Option<SavedResets>,
     #[serde(default)]
-    token_usage: Option<TokenUsageSummary>,
-    #[serde(default)]
-    daily_usage: Vec<DailyUsagePoint>,
+    history: Option<ProviderHistory>,
     #[serde(default)]
     stale: bool,
     #[serde(default)]
     error: Option<String>,
+}
+
+impl ProviderUsage {
+    /// A successful reading made at `now`.
+    fn read(name: &str, usage_rows: Vec<UsageRow>, now: DateTime<Utc>) -> Self {
+        Self {
+            name: name.to_string(),
+            updated_at: Some(now.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            headline_id: headline(&usage_rows).map(|row| row.id.clone()),
+            usage_rows,
+            ..Self::default()
+        }
+    }
+
+    fn headline(&self) -> Option<&UsageRow> {
+        let id = self.headline_id.as_deref()?;
+        self.usage_rows.iter().find(|row| row.id == id)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -293,17 +306,58 @@ struct CollectorState {
     claude_next_attempt_at: Option<String>,
     #[serde(default)]
     claude_rate_limit_failures: u32,
+    #[serde(default)]
+    alerts: AlertState,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum SnapshotStatus {
+    Ready,
+    /// Nothing was read yet. `error` says why, once an attempt has failed.
+    Missing,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageSnapshotResponse {
-    status: String,
-    path: String,
-    source: Option<String>,
+    status: SnapshotStatus,
+    /// Grows with every response, so that a window can drop one that was
+    /// overtaken by a newer one.
+    revision: u64,
     updated_at: Option<String>,
     providers: Vec<ProviderUsage>,
     error: Option<String>,
+}
+
+impl UsageSnapshotResponse {
+    fn new(snapshot: Option<UsageSnapshotFile>, error: Option<String>) -> Self {
+        static REVISION: AtomicU64 = AtomicU64::new(1);
+        let revision = REVISION.fetch_add(1, Ordering::Relaxed);
+        match snapshot {
+            Some(snapshot) => Self {
+                status: SnapshotStatus::Ready,
+                revision,
+                updated_at: Some(snapshot.updated_at),
+                providers: snapshot.providers,
+                error,
+            },
+            None => Self {
+                status: SnapshotStatus::Missing,
+                revision,
+                updated_at: None,
+                providers: Vec::new(),
+                error,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum ProviderPage {
+    Usage,
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -341,6 +395,15 @@ impl LoginProvider {
             Self::Claude => &["auth", "login", "--claudeai"],
         }
     }
+
+    fn page_url(self, page: ProviderPage) -> &'static str {
+        match (self, page) {
+            (Self::Codex, ProviderPage::Usage) => "https://chatgpt.com/settings/usage?tab=overview",
+            (Self::Codex, ProviderPage::Status) => "https://status.openai.com/",
+            (Self::Claude, ProviderPage::Usage) => "https://claude.ai/settings/usage",
+            (Self::Claude, ProviderPage::Status) => "https://status.claude.com/",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,13 +429,6 @@ struct ProviderLoginResponse {
 struct CliCommandOutput {
     success: bool,
     stdout: String,
-}
-
-fn usage_snapshot_candidate() -> Result<SnapshotCandidate, String> {
-    Ok(SnapshotCandidate {
-        path: collected_usage_snapshot_path()?,
-        source: SnapshotSource::LilimitCollected,
-    })
 }
 
 fn lilimit_config_dir() -> Result<PathBuf, String> {
@@ -556,6 +612,36 @@ fn run_cli_command(
     let mut command = Command::new(binary);
     command.args(args);
     run_configured_cli_command(command, timeout, capture_stdout, send_enter)
+}
+
+/// The version of the installed Claude Code. The tool is only asked again after
+/// an update has replaced it.
+fn claude_cli_version() -> Option<String> {
+    static KNOWN: Mutex<Option<(PathBuf, SystemTime, String)>> = Mutex::new(None);
+    let binary = fs::canonicalize(resolve_cli_binary(LoginProvider::Claude)?).ok()?;
+    let modified = fs::metadata(&binary)
+        .and_then(|meta| meta.modified())
+        .ok()?;
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((path, time, version)) = known.as_ref() {
+        if *path == binary && *time == modified {
+            return Some(version.clone());
+        }
+    }
+    let output = run_cli_command(&binary, &["--version"], CLI_STATUS_TIMEOUT, true, false).ok()?;
+    let version = parse_cli_version(&output.stdout)?;
+    *known = Some((binary, modified, version.clone()));
+    Some(version)
+}
+
+/// `2.1.353` from `2.1.353 (Claude Code)`.
+fn parse_cli_version(output: &str) -> Option<String> {
+    let version = output.split_whitespace().next()?;
+    let is_version = version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    is_version.then(|| version.to_string())
 }
 
 fn run_cli_login(binary: &Path, provider: LoginProvider) -> Result<CliCommandOutput, String> {
@@ -794,15 +880,39 @@ fn save_widget_settings(
             }
         }
     }
-    let _ = app.emit_to("main", "settings-changed", &next);
-    let _ = app.emit_to("settings", "settings-changed", &next);
-    sync_tray_title_from_current_snapshot(&app);
+    let _ = app.emit("settings-changed", &next);
+    sync_tray_from_stored_snapshot(&app);
+    if next.alerts && !existing.alerts {
+        notify::send(
+            "Alerts are on",
+            "lilimit tells you when a limit runs low or resets.",
+        );
+    }
+    if next.keychain_access != existing.keychain_access {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = collect_usage_snapshot(app, true, false).await;
+        });
+    }
 
     Ok(next)
 }
 
+/// Asks the system whether lilimit may show notifications. The system shows
+/// its question once; later calls only report the answer.
+#[tauri::command]
+async fn request_alert_permission() -> Result<AlertPermission, String> {
+    tauri::async_runtime::spawn_blocking(notify::request_permission)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn show_settings_window(app: AppHandle) -> Result<(), String> {
+    open_settings_window(&app)
+}
+
+fn open_settings_window(app: &AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("settings")
         .ok_or_else(|| "Settings window is unavailable.".to_string())?;
@@ -1078,171 +1188,55 @@ fn clamp_axis(value: i32, min: i32, max: i32) -> i32 {
     value.clamp(min, max)
 }
 
+/// The last snapshot as it is on disk, without any network access.
 #[tauri::command]
-fn get_usage_snapshot(app: AppHandle) -> UsageSnapshotResponse {
-    let candidate = match usage_snapshot_candidate() {
-        Ok(candidate) => candidate,
-        Err(error) => {
-            let response = UsageSnapshotResponse {
-                status: "ioError".to_string(),
-                path: String::new(),
-                source: None,
-                updated_at: None,
-                providers: Vec::new(),
-                error: Some(error),
-            };
-            sync_tray_title_from_response(&app, &response);
-            return response;
-        }
+fn get_usage_snapshot() -> UsageSnapshotResponse {
+    let _guard = lock_snapshot();
+    let snapshot = read_collected_usage_snapshot_file().unwrap_or_else(|error| {
+        eprintln!("lilimit could not read the stored snapshot: {error}");
+        None
+    });
+    UsageSnapshotResponse::new(snapshot.map(with_current_history), last_collection_error())
+}
+
+/// Opens one of a fixed set of provider pages in the default browser.
+#[tauri::command]
+fn open_provider_page(provider: LoginProvider, page: ProviderPage) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
     };
-
-    let path_text = candidate.path.to_string_lossy().into_owned();
-    let contents = match fs::read_to_string(&candidate.path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let response = UsageSnapshotResponse {
-                status: "missing".to_string(),
-                path: path_text,
-                source: None,
-                updated_at: None,
-                providers: Vec::new(),
-                error: None,
-            };
-            sync_tray_title_from_response(&app, &response);
-            return response;
-        }
-        Err(error) => {
-            let response = UsageSnapshotResponse {
-                status: "ioError".to_string(),
-                path: path_text,
-                source: Some(candidate.source.as_str().to_string()),
-                updated_at: None,
-                providers: Vec::new(),
-                error: Some(error.to_string()),
-            };
-            sync_tray_title_from_response(&app, &response);
-            return response;
-        }
-    };
-
-    let response = parse_lilimit_snapshot(&contents, &path_text, candidate.source);
-    sync_tray_title_from_response(&app, &response);
-    response
+    let mut child = Command::new(opener)
+        .arg(provider.page_url(page))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Could not open the browser: {error}"))?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
-fn parse_lilimit_snapshot(
-    contents: &str,
-    path_text: &str,
-    source: SnapshotSource,
-) -> UsageSnapshotResponse {
-    match serde_json::from_str::<UsageSnapshotFile>(contents) {
-        Ok(snapshot) => UsageSnapshotResponse {
-            status: "ready".to_string(),
-            path: path_text.to_string(),
-            source: Some(source.as_str().to_string()),
-            updated_at: Some(snapshot.updated_at),
-            providers: snapshot
-                .providers
-                .into_iter()
-                .map(normalize_lilimit_provider)
-                .collect(),
-            error: None,
-        },
-        Err(error) => UsageSnapshotResponse {
-            status: "invalidJson".to_string(),
-            path: path_text.to_string(),
-            source: Some(source.as_str().to_string()),
-            updated_at: None,
-            providers: Vec::new(),
-            error: Some(error.to_string()),
-        },
-    }
-}
-
-fn normalize_lilimit_provider(mut provider: ProviderUsage) -> ProviderUsage {
-    provider.session_left_percent = provider.session_left_percent.map(clamp_percent);
-    provider.weekly_left_percent = provider.weekly_left_percent.map(clamp_percent);
-
-    if provider.usage_rows.is_empty() {
-        if let Some(percent_left) = provider.session_left_percent {
-            provider.usage_rows.push(UsageRow {
-                id: "session".to_string(),
-                title: "Session".to_string(),
-                percent_left: Some(percent_left),
-                reset_text: Some(provider.reset_text.clone()).filter(|value| !value.is_empty()),
-            });
-        }
-
-        if let Some(percent_left) = provider.weekly_left_percent {
-            provider.usage_rows.push(UsageRow {
-                id: "weekly".to_string(),
-                title: "Weekly".to_string(),
-                percent_left: Some(percent_left),
-                reset_text: None,
-            });
-        }
-    }
-
-    apply_codex_weekly_cap(&mut provider);
-
-    provider
-}
-
-// CodexBar treats the weekly window as a hard cap on the shorter session
-// window. A positive session balance is not usable while an exhausted weekly
-// window is still active, so normalize it to zero for every consumer (widget,
-// full details, and tray) instead of correcting only one presentation layer.
-fn apply_codex_weekly_cap(provider: &mut ProviderUsage) {
-    if !provider.name.eq_ignore_ascii_case("codex") {
-        return;
-    }
-
-    let weekly_is_exhausted = provider
-        .usage_rows
+/// Codex treats the weekly window as a cap on the session window: whatever is
+/// left of the session cannot be used until the week resets.
+fn apply_codex_weekly_cap(rows: &mut [UsageRow], now: DateTime<Utc>) {
+    let exhausted = rows
         .iter()
-        .find(|row| row.id == "weekly" || row.id == "secondary")
-        .and_then(|row| row.percent_left)
-        .is_some_and(|percent| clamp_percent(percent) <= 0.0);
-    if !weekly_is_exhausted {
+        .find(|row| row.id == "weekly" && row.is_exhausted());
+    let Some(resets_at) = exhausted.map(|weekly| weekly.resets_at) else {
         return;
-    }
-
-    let weekly_reset = provider
-        .secondary
-        .as_ref()
-        .and_then(|window| window.resets_at.as_deref())
-        .and_then(parse_rfc3339_datetime);
-    let weekly_reset_is_active = match weekly_reset {
-        Some(reset) => reset > Utc::now(),
-        None => true,
     };
-    if !weekly_reset_is_active {
+    if resets_at.is_some_and(|resets_at| resets_at <= now) {
         return;
     }
-
-    if provider.session_left_percent.is_some() {
-        provider.session_left_percent = Some(0.0);
+    for row in rows.iter_mut().filter(|row| row.id == "session") {
+        row.percent_left = Some(0.0);
+        row.resets_at = resets_at.max(row.resets_at);
+        row.pace = None;
     }
-    if let Some(primary) = provider.primary.as_mut() {
-        if primary.percent_left.is_some() {
-            primary.percent_left = Some(0.0);
-        }
-        if primary.used_percent.is_some() {
-            primary.used_percent = Some(100.0);
-        }
-    }
-    for row in &mut provider.usage_rows {
-        if (row.id == "session" || row.id == "primary") && row.percent_left.is_some() {
-            row.percent_left = Some(0.0);
-        }
-    }
-}
-
-fn clamp_percent(value: f64) -> f64 {
-    if !value.is_finite() {
-        return 0.0;
-    }
-    value.clamp(0.0, 100.0)
 }
 
 fn clamp_scale(value: f64) -> f64 {
@@ -1330,7 +1324,7 @@ impl std::fmt::Display for UsageFetchError {
             UsageFetchError::RateLimited(Some(retry_at)) => write!(
                 formatter,
                 "rate limited; retry {}",
-                reset_countdown_description(*retry_at)
+                countdown(*retry_at, Utc::now())
             ),
             UsageFetchError::RateLimited(None) => write!(formatter, "rate limited"),
             UsageFetchError::Message(message) => write!(formatter, "{message}"),
@@ -1412,6 +1406,17 @@ struct CodexUsageWindow {
     reset_at: Option<i64>,
     #[serde(default)]
     limit_window_seconds: Option<i64>,
+}
+
+impl CodexUsageWindow {
+    fn window_minutes(&self) -> Option<f64> {
+        self.limit_window_seconds
+            .map(|seconds| seconds as f64 / 60.0)
+    }
+
+    fn resets_at(&self) -> Option<DateTime<Utc>> {
+        DateTime::from_timestamp(self.reset_at?, 0)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1509,6 +1514,9 @@ struct ClaudeOAuthUsageResponse {
     limits: Vec<ClaudeOAuthLimit>,
     #[serde(default)]
     extra_usage: Option<ClaudeExtraUsage>,
+    /// Saved limit resets, under the name the API uses for them.
+    #[serde(default)]
+    cedar_ember: Option<Value>,
 }
 
 impl ClaudeOAuthUsageResponse {
@@ -1577,58 +1585,96 @@ struct ClaudeExtraUsage {
 }
 
 #[tauri::command]
-async fn refresh_collected_usage_snapshot(
-    app: AppHandle,
-    force: Option<bool>,
-) -> Result<UsageSnapshotResponse, String> {
-    collect_usage_snapshot(app, force, false).await
+async fn refresh_usage(app: AppHandle) -> Result<UsageSnapshotResponse, String> {
+    request_history_scan();
+    collect_usage_snapshot(app, true, false).await
 }
 
+/// Guards every read-change-write of the stored snapshot. The quota collector
+/// and the history worker both update it.
+fn lock_snapshot() -> MutexGuard<'static, ()> {
+    static SNAPSHOT: Mutex<()> = Mutex::new(());
+    SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+static LAST_COLLECTION_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn last_collection_error() -> Option<String> {
+    LAST_COLLECTION_ERROR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn set_last_collection_error(error: Option<String>) {
+    *LAST_COLLECTION_ERROR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
+}
+
+/// Reads both quotas, stores them, and shows them everywhere.
 async fn collect_usage_snapshot(
     app: AppHandle,
-    force: Option<bool>,
+    force: bool,
     bypass_claude_backoff: bool,
 ) -> Result<UsageSnapshotResponse, String> {
-    let retry_failed_snapshot = INITIAL_COLLECTION.swap(false, Ordering::AcqRel);
-    let force = force.unwrap_or(false);
-    let settings = read_widget_settings().unwrap_or_default();
-    let previous_snapshot = read_collected_usage_snapshot_file().unwrap_or(None);
-    if !force {
-        let refresh_interval = if low_power_mode_is_effective(settings.low_power_mode) {
-            LOW_POWER_REFRESH_INTERVAL
-        } else {
-            COLLECTION_REFRESH_INTERVAL
-        };
-        if let Some(snapshot) = previous_snapshot.as_ref() {
-            if snapshot_is_fresh(
-                snapshot,
-                refresh_interval.saturating_sub(COLLECTION_FRESHNESS_TOLERANCE),
-                retry_failed_snapshot,
-            ) {
-                let response = response_from_snapshot_file(snapshot)?;
-                sync_tray_title_from_response(&app, &response);
-                return Ok(response);
-            }
-        }
-    }
+    static COLLECTION: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+    let _running = COLLECTION.lock().await;
 
-    let client = reqwest::Client::builder()
+    let result = collect_provider_quotas(force, bypass_claude_backoff).await;
+    let response = match result {
+        Ok((providers, errors)) => {
+            let error = (!errors.is_empty()).then(|| errors.join(" / "));
+            if let Some(error) = error.as_deref() {
+                eprintln!("lilimit collector warning: {error}");
+            }
+            set_last_collection_error(None);
+            let _guard = lock_snapshot();
+            let snapshot = with_current_history(UsageSnapshotFile {
+                updated_at: now_iso_string(),
+                providers,
+            });
+            write_collected_usage_snapshot(&snapshot)?;
+            UsageSnapshotResponse::new(Some(snapshot), error)
+        }
+        Err(error) => {
+            set_last_collection_error(Some(error.clone()));
+            publish_snapshot(&app, &UsageSnapshotResponse::new(None, Some(error.clone())));
+            return Err(error);
+        }
+    };
+    publish_snapshot(&app, &response);
+    Ok(response)
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .user_agent("lilimit")
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+}
+
+async fn collect_provider_quotas(
+    force: bool,
+    bypass_claude_backoff: bool,
+) -> Result<(Vec<ProviderUsage>, Vec<String>), String> {
+    let settings = read_widget_settings().unwrap_or_default();
+    let previous_snapshot = read_collected_usage_snapshot_file().unwrap_or(None);
+    let client = http_client()?;
 
     let mut collector_state = read_collector_state();
-    let previous_codex = previous_snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot_provider(snapshot, "Codex"))
-        .cloned();
-    let previous_claude = previous_snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot_provider(snapshot, "Claude"))
-        .cloned();
+    let previous = |name| {
+        previous_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot_provider(snapshot, name))
+            .cloned()
+    };
+    let (previous_codex, previous_claude) = (previous("Codex"), previous("Claude"));
 
-    let codex_result = collect_codex_provider(&client, previous_codex, force).await;
+    let codex_result = collect_codex_provider(&client, previous_codex).await;
     let claude_result = collect_claude_provider(
         &client,
         settings.keychain_access,
@@ -1638,6 +1684,23 @@ async fn collect_usage_snapshot(
         bypass_claude_backoff,
     )
     .await;
+
+    let now = Utc::now();
+    for result in [&codex_result, &claude_result] {
+        let ProviderCollectionResult::Provider(provider) = result else {
+            continue;
+        };
+        // Evaluated even while alerts are off, so that turning them on does
+        // not announce old news.
+        let alerts = collector_state
+            .alerts
+            .update(&provider.name, &provider.usage_rows, now);
+        if settings.alerts {
+            for alert in alerts {
+                notify::send(&alert.title, &alert.body);
+            }
+        }
+    }
     write_collector_state(&collector_state)?;
 
     let any_available = [&codex_result, &claude_result]
@@ -1662,37 +1725,245 @@ async fn collect_usage_snapshot(
     }
 
     if providers.is_empty() {
-        return Err(if errors.is_empty() {
-            "No Codex or Claude credentials found.".to_string()
-        } else {
-            errors.join(" / ")
-        });
+        return Err(errors.join(" / "));
     }
+    Ok((providers, errors))
+}
 
-    let snapshot = UsageSnapshotFile {
-        updated_at: now_iso_string(),
-        providers,
+fn publish_snapshot(app: &AppHandle, response: &UsageSnapshotResponse) {
+    sync_tray(app, &response.providers);
+    let _ = app.emit("usage-changed", response);
+}
+
+/// Refreshes the quotas on a timer. This runs here and not in the widget
+/// because systems pause the timers of hidden web views.
+fn start_refresh_loop(app: AppHandle) {
+    thread::spawn(move || {
+        let mut last_attempt = read_collected_usage_snapshot_file()
+            .unwrap_or(None)
+            // A snapshot with failures is worth another try right away.
+            .filter(|snapshot| {
+                snapshot
+                    .providers
+                    .iter()
+                    .all(|provider| !provider.stale && provider.error.is_none())
+            })
+            .and_then(|snapshot| parse_rfc3339_datetime(&snapshot.updated_at));
+        loop {
+            if refresh_is_due(
+                last_attempt,
+                next_reset_after(last_attempt),
+                Utc::now(),
+                || refresh_interval(COLLECTION_REFRESH_INTERVAL),
+            ) {
+                last_attempt = Some(Utc::now());
+                let _ = tauri::async_runtime::block_on(collect_usage_snapshot(
+                    app.clone(),
+                    false,
+                    false,
+                ));
+            }
+            thread::sleep(REFRESH_CHECK_INTERVAL);
+        }
+    });
+}
+
+/// `normal`, or the low-power interval while low power mode is on.
+fn refresh_interval(normal: Duration) -> Duration {
+    let settings = read_widget_settings().unwrap_or_default();
+    if low_power_mode_is_effective(settings.low_power_mode) {
+        LOW_POWER_REFRESH_INTERVAL
+    } else {
+        normal
+    }
+}
+
+/// The earliest moment after `last_attempt` when a known window resets.
+fn next_reset_after(last_attempt: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    let last_attempt = last_attempt?;
+    read_collected_usage_snapshot_file()
+        .ok()??
+        .providers
+        .iter()
+        .flat_map(|provider| &provider.usage_rows)
+        .filter_map(|row| row.resets_at)
+        .filter(|resets_at| *resets_at > last_attempt)
+        .min()
+}
+
+fn refresh_is_due(
+    last_attempt: Option<DateTime<Utc>>,
+    next_reset: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    interval: impl FnOnce() -> Duration,
+) -> bool {
+    // A last attempt in the future means the clock was changed.
+    let Some(age) = last_attempt.and_then(|attempt| (now - attempt).to_std().ok()) else {
+        return true;
     };
-    write_collected_usage_snapshot(&snapshot)?;
-
-    let path = collected_usage_snapshot_path()?;
-    let contents = serde_json::to_string(&snapshot).map_err(|error| error.to_string())?;
-    let mut response = parse_lilimit_snapshot(
-        &contents,
-        &path.to_string_lossy(),
-        SnapshotSource::LilimitCollected,
-    );
-    sync_tray_title_from_response(&app, &response);
-    if !errors.is_empty() {
-        let error_summary = errors.join(" / ");
-        eprintln!("lilimit collector warning: {error_summary}");
-        response.error = Some(error_summary);
+    if next_reset.is_some_and(|reset| reset <= now) && age >= RESET_REFRESH_DELAY {
+        return true;
     }
-    // A forced refresh can come from the settings window, which the widget
-    // window can't observe; push the fresh snapshot so it doesn't keep showing
-    // stale data until its next poll tick.
-    let _ = app.emit_to("main", "usage-changed", &response);
-    Ok(response)
+    // Finding out the interval can start a process, so it waits until it can
+    // make a difference.
+    age >= COLLECTION_REFRESH_INTERVAL && age >= interval()
+}
+
+#[derive(Default)]
+struct CurrentHistory {
+    known: bool,
+    codex: Option<ProviderHistory>,
+    claude: Option<ProviderHistory>,
+}
+
+static HISTORY: Mutex<CurrentHistory> = Mutex::new(CurrentHistory {
+    known: false,
+    codex: None,
+    claude: None,
+});
+static HISTORY_REQUEST: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+fn request_history_scan() {
+    let (requested, wake) = &HISTORY_REQUEST;
+    *requested
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    wake.notify_all();
+}
+
+/// Puts the newest history into a snapshot. Until the first scan of this run
+/// has a result, history stored earlier today is good enough.
+fn with_current_history(mut snapshot: UsageSnapshotFile) -> UsageSnapshotFile {
+    let current = HISTORY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let today = Local::now().date_naive();
+    for provider in &mut snapshot.providers {
+        if current.known {
+            provider.history = match provider.name.as_str() {
+                "Codex" => current.codex.clone(),
+                _ => current.claude.clone(),
+            };
+        } else if provider
+            .history
+            .as_ref()
+            .is_some_and(|history| history.as_of != today)
+        {
+            provider.history = None;
+        }
+    }
+    snapshot
+}
+
+/// Keeps the token history up to date, independently of the quota requests:
+/// the first scan of a machine can take a while.
+fn start_history_worker(app: AppHandle) {
+    thread::spawn(move || {
+        let dir = match lilimit_config_dir() {
+            Ok(dir) => dir.join(HISTORY_DIR),
+            Err(error) => {
+                eprintln!("lilimit cannot keep a history: {error}");
+                return;
+            }
+        };
+        let mut store = HistoryStore::load(dir);
+        let mut last_save = Instant::now();
+        loop {
+            let today = Local::now().date_naive();
+            let low_power = low_power_mode_is_effective(
+                read_widget_settings().unwrap_or_default().low_power_mode,
+            );
+            let threads = if low_power {
+                1
+            } else {
+                thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).clamp(1, 4))
+            };
+            let progress = store.scan(&history_roots(), today, threads, HISTORY_PASS_BUDGET);
+            publish_history(
+                &app,
+                store.codex_summary(today),
+                store.claude_summary(today),
+            );
+            if progress.complete || last_save.elapsed() >= HISTORY_SAVE_INTERVAL {
+                if let Err(error) = store.save() {
+                    eprintln!("lilimit could not save its history: {error}");
+                }
+                last_save = Instant::now();
+            }
+            if progress.complete {
+                wait_for_history_request(history_pause());
+            }
+        }
+    });
+}
+
+/// The time until the next scan. "Today" also has to change at midnight.
+fn history_pause() -> Duration {
+    const DAY_SECONDS: u32 = 24 * 60 * 60;
+    let until_midnight = DAY_SECONDS.saturating_sub(Local::now().num_seconds_from_midnight());
+    refresh_interval(LOCAL_HISTORY_REFRESH_INTERVAL)
+        .min(Duration::from_secs(u64::from(until_midnight) + 1))
+}
+
+fn wait_for_history_request(pause: Duration) {
+    let (requested, wake) = &HISTORY_REQUEST;
+    let requested = requested
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (mut requested, _) = wake
+        .wait_timeout_while(requested, pause, |requested| !*requested)
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *requested = false;
+}
+
+fn history_roots() -> HistoryRoots {
+    let codex = codex_home_dir()
+        .map(|home| vec![home.join("sessions"), home.join("archived_sessions")])
+        .unwrap_or_default();
+    let mut claude = claude_config_root()
+        .map(|root| vec![root.join("projects")])
+        .unwrap_or_default();
+    // Claude Code used this place for a while; old sessions stay there.
+    if env::var_os("CLAUDE_CONFIG_DIR").is_none_or(|value| value.is_empty()) {
+        if let Ok(home) = home_dir() {
+            claude.push(home.join(".config").join("claude").join("projects"));
+        }
+    }
+    HistoryRoots { codex, claude }
+}
+
+fn publish_history(
+    app: &AppHandle,
+    codex: Option<ProviderHistory>,
+    claude: Option<ProviderHistory>,
+) {
+    let _guard = lock_snapshot();
+    {
+        let mut current = HISTORY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current.known && current.codex == codex && current.claude == claude {
+            return;
+        }
+        *current = CurrentHistory {
+            known: true,
+            codex,
+            claude,
+        };
+    }
+    // Without a snapshot there is nothing to add to yet. The collector picks
+    // the history up when it writes the first one.
+    let Ok(Some(snapshot)) = read_collected_usage_snapshot_file() else {
+        return;
+    };
+    let snapshot = with_current_history(snapshot);
+    if let Err(error) = write_collected_usage_snapshot(&snapshot) {
+        eprintln!("lilimit could not store its history summary: {error}");
+    }
+    let _ = app.emit(
+        "usage-changed",
+        &UsageSnapshotResponse::new(Some(snapshot), None),
+    );
 }
 
 #[tauri::command]
@@ -1738,8 +2009,7 @@ async fn login_provider(
     // Manual refreshes bypass the five-minute provider cache. A completed login
     // additionally bypasses the old credential's backoff so the new account is
     // loaded immediately.
-    let refresh_result =
-        collect_usage_snapshot(app, Some(true), provider == LoginProvider::Claude).await;
+    let refresh_result = collect_usage_snapshot(app, true, provider == LoginProvider::Claude).await;
     let (snapshot, refresh_error) = match refresh_result {
         Ok(snapshot) => {
             let selected_error = snapshot
@@ -1778,48 +2048,10 @@ fn write_collected_usage_snapshot(snapshot: &UsageSnapshotFile) -> Result<(), St
 fn unavailable_provider(name: &str, error: String) -> ProviderUsage {
     ProviderUsage {
         name: name.to_string(),
-        account_email: None,
-        plan_text: None,
-        session_left_percent: None,
-        weekly_left_percent: None,
-        reset_text: "auth".to_string(),
-        updated_at: None,
-        usage_rows: Vec::new(),
-        primary: None,
-        secondary: None,
-        tertiary: None,
-        credits_remaining: None,
-        code_review_remaining_percent: None,
-        token_usage: None,
-        daily_usage: Vec::new(),
         stale: true,
         error: Some(error),
+        ..ProviderUsage::default()
     }
-}
-
-fn response_from_snapshot_file(
-    snapshot: &UsageSnapshotFile,
-) -> Result<UsageSnapshotResponse, String> {
-    let path = collected_usage_snapshot_path()?;
-    let contents = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
-    Ok(parse_lilimit_snapshot(
-        &contents,
-        &path.to_string_lossy(),
-        SnapshotSource::LilimitCollected,
-    ))
-}
-
-fn snapshot_is_fresh(
-    snapshot: &UsageSnapshotFile,
-    interval: Duration,
-    retry_failed_snapshot: bool,
-) -> bool {
-    timestamp_is_within(&snapshot.updated_at, interval)
-        && (!retry_failed_snapshot
-            || snapshot
-                .providers
-                .iter()
-                .all(|provider| !provider.stale && provider.error.is_none()))
 }
 
 fn timestamp_is_within(value: &str, interval: Duration) -> bool {
@@ -1878,9 +2110,8 @@ enum ProviderCollectionResult {
 async fn collect_codex_provider(
     client: &reqwest::Client,
     previous: Option<ProviderUsage>,
-    force_local_scan: bool,
 ) -> ProviderCollectionResult {
-    match fetch_codex_provider(client, force_local_scan).await {
+    match fetch_codex_provider(client).await {
         Ok(provider) => ProviderCollectionResult::Provider(provider),
         Err(error) => {
             let message = error.to_string();
@@ -1908,11 +2139,13 @@ async fn collect_claude_provider(
 ) -> ProviderCollectionResult {
     if !bypass_cache {
         if let Some(provider) = previous.as_ref() {
-            if provider
-                .updated_at
-                .as_deref()
-                .is_some_and(|updated_at| timestamp_is_within(updated_at, CLAUDE_REFRESH_INTERVAL))
-            {
+            let is_recent = provider.updated_at.as_deref().is_some_and(|updated_at| {
+                timestamp_is_within(
+                    updated_at,
+                    CLAUDE_REFRESH_INTERVAL.saturating_sub(COLLECTION_FRESHNESS_TOLERANCE),
+                )
+            });
+            if is_recent && !provider.stale {
                 return ProviderCollectionResult::Provider(provider.clone());
             }
         }
@@ -1922,7 +2155,7 @@ async fn collect_claude_provider(
         if let Some(next_attempt_at) = claude_backoff_until(collector_state) {
             let warning = format!(
                 "rate limited; retry {}",
-                reset_countdown_description(next_attempt_at)
+                countdown(next_attempt_at, Utc::now())
             );
             if let Some(provider) = previous {
                 return ProviderCollectionResult::Cached {
@@ -1934,7 +2167,7 @@ async fn collect_claude_provider(
         }
     }
 
-    match fetch_claude_provider(client, keychain_access, bypass_cache).await {
+    match fetch_claude_provider(client, keychain_access).await {
         Ok(provider) => {
             collector_state.claude_next_attempt_at = None;
             collector_state.claude_rate_limit_failures = 0;
@@ -2024,10 +2257,7 @@ fn is_transient_fetch_error(message: &str) -> bool {
         || lower.contains("http 504")
 }
 
-async fn fetch_codex_provider(
-    client: &reqwest::Client,
-    force_local_scan: bool,
-) -> Result<ProviderUsage, UsageFetchError> {
+async fn fetch_codex_provider(client: &reqwest::Client) -> Result<ProviderUsage, UsageFetchError> {
     let credentials = load_codex_credentials().map_err(UsageFetchError::Message)?;
     let mut identity = None;
     let account_id = if credentials.is_personal_access_token {
@@ -2070,18 +2300,72 @@ async fn fetch_codex_provider(
         }
     }
 
-    // Reading Codex's local session logs walks the filesystem and parses JSONL;
-    // keep that off the async runtime's worker threads. Automatic local-history
-    // scans have a 15-minute energy floor; manual refreshes run immediately.
-    let local_usage = tauri::async_runtime::spawn_blocking(move || {
-        cached_codex_local_token_usage(force_local_scan)
+    let saved_resets =
+        fetch_codex_saved_resets(client, &credentials.access_token, account_id.as_deref()).await;
+    Ok(ProviderUsage {
+        saved_resets,
+        ..codex_provider_from_usage(response, Utc::now())
     })
-    .await
-    .map_err(|error| UsageFetchError::Message(error.to_string()))?;
-    Ok(codex_provider_from_usage_with_local_usage(
-        response,
-        local_usage,
-    ))
+}
+
+/// Saved resets are an extra: any failure just leaves them out.
+async fn fetch_codex_saved_resets(
+    client: &reqwest::Client,
+    access_token: &str,
+    account_id: Option<&str>,
+) -> Option<SavedResets> {
+    // Only the ChatGPT backend has them.
+    let usage_url = resolve_codex_usage_url();
+    let base = usage_url.strip_suffix("/wham/usage")?;
+    let mut request = client
+        .get(format!("{base}/wham/rate-limit-reset-credits"))
+        .timeout(CODEX_RESET_CREDITS_TIMEOUT)
+        .bearer_auth(access_token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, "codex_cli_rs/lilimit")
+        .header("OpenAI-Beta", "codex-1")
+        .header("originator", "Codex Desktop");
+    if let Some(account_id) = account_id.filter(|value| !value.is_empty()) {
+        request = request.header("ChatGPT-Account-Id", account_id);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    codex_saved_resets(&response.json::<Value>().await.ok()?, Utc::now())
+}
+
+fn codex_saved_resets(response: &Value, now: DateTime<Utc>) -> Option<SavedResets> {
+    let expiries = response
+        .get("credits")?
+        .as_array()?
+        .iter()
+        .filter(|credit| credit.get("status").and_then(Value::as_str) == Some("available"))
+        .map(|credit| {
+            string_at(credit, &["expires_at"]).and_then(|date| parse_rfc3339_datetime(&date))
+        });
+    saved_resets(expiries.map(|expiry| (1, expiry)), now)
+}
+
+/// Adds up `(count, expiry)` pairs, leaving out what has expired.
+fn saved_resets(
+    grants: impl Iterator<Item = (u32, Option<DateTime<Utc>>)>,
+    now: DateTime<Utc>,
+) -> Option<SavedResets> {
+    let mut resets = SavedResets {
+        available: 0,
+        next_expiry: None,
+    };
+    for (count, expiry) in grants {
+        if count == 0 || expiry.is_some_and(|expiry| expiry <= now) {
+            continue;
+        }
+        resets.available = resets.available.saturating_add(count);
+        resets.next_expiry = [resets.next_expiry, expiry].into_iter().flatten().min();
+    }
+    (1..=MAX_SAVED_RESETS)
+        .contains(&resets.available)
+        .then_some(resets)
 }
 
 fn load_codex_credentials() -> Result<CodexCredentials, String> {
@@ -2295,96 +2579,75 @@ fn codex_config_chatgpt_base_url() -> Option<String> {
     None
 }
 
-fn codex_provider_from_usage_with_local_usage(
-    response: CodexUsageApiResponse,
-    local_usage: Option<(Option<TokenUsageSummary>, Vec<DailyUsagePoint>)>,
-) -> ProviderUsage {
-    let monthly_limit = resolved_codex_spend_limit(&response).cloned();
-    let primary_raw = response
-        .rate_limit
-        .as_ref()
-        .and_then(|details| details.primary_window.as_ref())
-        .and_then(rate_window_from_codex);
-    let secondary_raw = response
-        .rate_limit
-        .as_ref()
-        .and_then(|details| details.secondary_window.as_ref())
-        .and_then(rate_window_from_codex);
-    let (primary, secondary) = normalize_codex_rate_windows(primary_raw, secondary_raw);
-    let monthly = monthly_limit.as_ref().and_then(codex_monthly_window);
-    let mut usage_rows = Vec::new();
-
-    if let Some(window) = primary.as_ref() {
-        let (id, title) = match codex_window_role(window) {
-            "weekly" => ("weekly", "Weekly"),
-            "monthly" => ("monthly", "Monthly"),
-            _ => ("session", "Session"),
-        };
-        usage_rows.push(usage_row_from_window(id, title, window));
-    }
-    if let Some(window) = secondary.as_ref() {
-        let (id, title) = match codex_window_role(window) {
-            "session" => ("session", "Session"),
-            "monthly" => ("monthly", "Monthly"),
-            _ => ("weekly", "Weekly"),
-        };
-        usage_rows.push(usage_row_from_window(id, title, window));
-    }
-    if let Some(window) = monthly.as_ref() {
-        usage_rows.push(usage_row_from_window(
-            "monthly-credit",
-            "Monthly credit limit",
-            window,
-        ));
-    }
-    usage_rows.extend(codex_additional_usage_rows(
+fn codex_provider_from_usage(response: CodexUsageApiResponse, now: DateTime<Utc>) -> ProviderUsage {
+    let windows = response.rate_limit.as_ref();
+    let mut rows = [
+        windows
+            .and_then(|details| details.primary_window.as_ref())
+            .and_then(|window| codex_usage_row(window, "session", now)),
+        windows
+            .and_then(|details| details.secondary_window.as_ref())
+            .and_then(|window| codex_usage_row(window, "weekly", now)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    // Some plans send the weekly window first.
+    rows.sort_by_key(|row| match row.id.as_str() {
+        "session" => 0,
+        "weekly" => 1,
+        _ => 2,
+    });
+    apply_codex_weekly_cap(&mut rows, now);
+    rows.extend(
+        resolved_codex_spend_limit(&response).and_then(|limit| codex_monthly_row(limit, now)),
+    );
+    rows.extend(codex_additional_usage_rows(
         response
             .additional_rate_limits
             .as_deref()
             .unwrap_or_default(),
+        now,
     ));
 
-    let reset_text = primary
-        .as_ref()
-        .and_then(|window| window.reset_description.clone())
-        .or_else(|| {
-            monthly
-                .as_ref()
-                .and_then(|window| window.reset_description.clone())
-        })
-        .unwrap_or_default();
-    let (token_usage, daily_usage) = local_usage.unwrap_or((None, Vec::new()));
-
     ProviderUsage {
-        name: "Codex".to_string(),
         account_email: response.email,
         plan_text: response
             .plan_type
             .as_deref()
             .and_then(codex_plan_display_text),
-        session_left_percent: primary.as_ref().and_then(|window| {
-            (codex_window_role(window) != "monthly")
-                .then_some(window.percent_left)
-                .flatten()
-        }),
-        weekly_left_percent: secondary.as_ref().and_then(|window| {
-            (codex_window_role(window) == "weekly")
-                .then_some(window.percent_left)
-                .flatten()
-        }),
-        reset_text,
-        updated_at: Some(now_iso_string()),
-        usage_rows,
-        primary,
-        secondary,
-        tertiary: monthly,
         credits_remaining: response.credits.and_then(|credits| credits.balance),
-        code_review_remaining_percent: None,
-        token_usage,
-        daily_usage,
-        stale: false,
-        error: None,
+        ..ProviderUsage::read("Codex", rows, now)
     }
+}
+
+/// Names a window by its length; `fallback_id` is for lengths lilimit does not
+/// know.
+fn codex_usage_row(
+    window: &CodexUsageWindow,
+    fallback_id: &'static str,
+    now: DateTime<Utc>,
+) -> Option<UsageRow> {
+    let minutes = window.window_minutes();
+    let id = match minutes.map(|minutes| minutes.round() as i64) {
+        Some(300) => "session",
+        Some(10_080) => "weekly",
+        Some(43_200) => "monthly",
+        _ => fallback_id,
+    };
+    let title = match id {
+        "session" => "Session",
+        "weekly" => "Weekly",
+        _ => "Monthly",
+    };
+    Some(UsageRow::new(
+        id,
+        title,
+        window.used_percent?,
+        minutes,
+        window.resets_at(),
+        now,
+    ))
 }
 
 fn resolved_codex_spend_limit(response: &CodexUsageApiResponse) -> Option<&CodexSpendControlLimit> {
@@ -2413,7 +2676,7 @@ fn codex_plan_supports_monthly_limit(plan: Option<&str>) -> bool {
     )
 }
 
-fn codex_monthly_window(limit: &CodexSpendControlLimit) -> Option<RateWindowDetail> {
+fn codex_monthly_row(limit: &CodexSpendControlLimit, now: DateTime<Utc>) -> Option<UsageRow> {
     let cap = limit
         .limit
         .filter(|value| value.is_finite() && *value > 0.0)?;
@@ -2425,1369 +2688,72 @@ fn codex_monthly_window(limit: &CodexSpendControlLimit) -> Option<RateWindowDeta
     let used_percent = limit
         .remaining_percent
         .filter(|value| value.is_finite())
-        .map(|remaining| 100.0 - remaining)
-        .unwrap_or((used / cap) * 100.0);
+        .map_or(used / cap * 100.0, |remaining| 100.0 - remaining);
     let resets_at = limit
         .reset_at
-        .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0));
-    let mut window =
-        rate_window_detail_from_parts(used_percent, Some(30.0 * 24.0 * 60.0), resets_at);
-    window.reset_description = Some(format!("${used:.2} / ${cap:.2}"));
-    Some(window)
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+    let row = UsageRow::new(
+        "monthly-credit",
+        "Monthly credits",
+        used_percent,
+        Some(30.0 * 24.0 * 60.0),
+        resets_at,
+        now,
+    );
+    Some(row.with_detail(Some(format!("${used:.2} of ${cap:.2}"))))
 }
 
-fn codex_additional_usage_rows(limits: &[CodexAdditionalRateLimit]) -> Vec<UsageRow> {
+fn codex_additional_usage_rows(
+    limits: &[CodexAdditionalRateLimit],
+    now: DateTime<Utc>,
+) -> Vec<UsageRow> {
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
     for limit in limits {
         let name = non_empty_trimmed(limit.limit_name.as_deref())
             .or_else(|| non_empty_trimmed(limit.metered_feature.as_deref()))
-            .unwrap_or("Codex extra limit");
-        let is_spark = name.to_ascii_lowercase().contains("spark")
-            || limit
-                .metered_feature
-                .as_deref()
-                .is_some_and(|value| value.to_ascii_lowercase().contains("spark"));
-        let candidates = [
-            limit
-                .rate_limit
-                .as_ref()
-                .and_then(|details| details.primary_window.as_ref()),
-            limit
-                .rate_limit
-                .as_ref()
-                .and_then(|details| details.secondary_window.as_ref()),
+            .unwrap_or("Extra limit");
+        let is_spark = [Some(name), limit.metered_feature.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| value.to_ascii_lowercase().contains("spark"));
+        let windows = limit.rate_limit.as_ref();
+        let windows = [
+            windows.and_then(|details| details.primary_window.as_ref()),
+            windows.and_then(|details| details.secondary_window.as_ref()),
         ];
-        for (index, snapshot) in candidates.into_iter().enumerate() {
-            let Some(window) = snapshot.and_then(rate_window_from_codex) else {
+        for (index, window) in windows.into_iter().enumerate() {
+            let Some((window, used_percent)) =
+                window.and_then(|window| Some((window, window.used_percent?)))
+            else {
                 continue;
             };
-            let (id, title) = if is_spark {
-                let weekly = window
-                    .window_minutes
-                    .is_some_and(|minutes| minutes >= 6.0 * 24.0 * 60.0)
-                    || index == 1;
-                if weekly {
+            let minutes = window.window_minutes();
+            let is_weekly = index == 1 || minutes.is_some_and(|minutes| minutes >= 6.0 * 1440.0);
+            let (id, title) = match (is_spark, is_weekly) {
+                (true, true) => ("codex-spark-weekly".to_string(), "Spark weekly".to_string()),
+                (true, false) => ("codex-spark".to_string(), "Spark session".to_string()),
+                (false, _) => {
+                    let suffix = if index == 0 { "" } else { "-secondary" };
                     (
-                        "codex-spark-weekly".to_string(),
-                        "Codex Spark Weekly".to_string(),
+                        format!("codex-{}{suffix}", claude_limit_slug(name)),
+                        name.to_string(),
                     )
-                } else {
-                    ("codex-spark".to_string(), "Codex Spark 5-hour".to_string())
                 }
-            } else {
-                let slug = claude_limit_slug(name);
-                let suffix = if index == 0 { "" } else { "-secondary" };
-                (format!("codex-{slug}{suffix}"), name.to_string())
             };
             if seen.insert(id.clone()) {
-                rows.push(usage_row_from_window(&id, &title, &window));
+                rows.push(UsageRow::new(
+                    id,
+                    title,
+                    used_percent,
+                    minutes,
+                    window.resets_at(),
+                    now,
+                ));
             }
         }
     }
     rows
-}
-
-#[derive(Debug, Clone, Copy)]
-struct CodexModelPricing {
-    input_rate: f64,
-    output_rate: f64,
-    cache_rate: Option<f64>,
-    threshold_tokens: Option<i64>,
-    input_rate_above_threshold: Option<f64>,
-    output_rate_above_threshold: Option<f64>,
-    cache_rate_above_threshold: Option<f64>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ClaudeModelPricing {
-    input_rate: f64,
-    output_rate: f64,
-    cache_creation_rate: f64,
-    cache_read_rate: f64,
-    threshold_tokens: Option<i64>,
-    input_rate_above_threshold: Option<f64>,
-    output_rate_above_threshold: Option<f64>,
-    cache_creation_rate_above_threshold: Option<f64>,
-    cache_read_rate_above_threshold: Option<f64>,
-}
-
-#[derive(Debug, Default)]
-struct LocalDayUsage {
-    total_tokens: i64,
-    cost_usd: f64,
-    cost_seen: bool,
-}
-
-#[derive(Debug, Default)]
-struct LocalModelUsage {
-    total_tokens: i64,
-    cost_usd: f64,
-    cost_seen: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct CodexTokenTotals {
-    input: i64,
-    cached: i64,
-    output: i64,
-}
-
-impl CodexTokenTotals {
-    fn total_tokens(self) -> i64 {
-        self.input.saturating_add(self.output).max(0)
-    }
-
-    fn add(self, other: CodexTokenTotals) -> CodexTokenTotals {
-        CodexTokenTotals {
-            input: self.input.saturating_add(other.input),
-            cached: self.cached.saturating_add(other.cached),
-            output: self.output.saturating_add(other.output),
-        }
-    }
-
-    fn delta_from(self, previous: CodexTokenTotals) -> CodexTokenTotals {
-        if self.input >= previous.input
-            && self.cached >= previous.cached
-            && self.output >= previous.output
-        {
-            return CodexTokenTotals {
-                input: self.input.saturating_sub(previous.input),
-                cached: self.cached.saturating_sub(previous.cached),
-                output: self.output.saturating_sub(previous.output),
-            };
-        }
-        self
-    }
-}
-
-type ScanSessionLogsFn = fn(
-    NaiveDate,
-    NaiveDate,
-    &mut BTreeMap<String, LocalDayUsage>,
-    &mut HashMap<String, LocalModelUsage>,
-);
-
-// CodexBar v0.49 migrated its usage history from the retired JSON snapshots to
-// SQLite. lilimit owns a small cross-platform scanner, so read the CLIs' source
-// JSONL directly instead of accidentally displaying a stale legacy cache.
-fn load_local_token_usage(
-    scan_session_logs: ScanSessionLogsFn,
-) -> Option<(Option<TokenUsageSummary>, Vec<DailyUsagePoint>)> {
-    let today = Local::now().date_naive();
-    let since = today.checked_sub_days(Days::new(29)).unwrap_or(today);
-    let mut days: BTreeMap<String, LocalDayUsage> = BTreeMap::new();
-    let mut models: HashMap<String, LocalModelUsage> = HashMap::new();
-
-    scan_session_logs(since, today, &mut days, &mut models);
-
-    summarize_local_token_usage(&days, &models)
-}
-
-fn load_codex_local_token_usage() -> Option<(Option<TokenUsageSummary>, Vec<DailyUsagePoint>)> {
-    load_local_token_usage(scan_codex_session_logs)
-}
-
-fn load_claude_local_token_usage() -> Option<(Option<TokenUsageSummary>, Vec<DailyUsagePoint>)> {
-    load_local_token_usage(scan_claude_session_logs)
-}
-
-type LocalTokenUsage = Option<(Option<TokenUsageSummary>, Vec<DailyUsagePoint>)>;
-
-struct TimedLocalTokenUsage {
-    updated_at: Instant,
-    value: LocalTokenUsage,
-}
-
-fn cached_codex_local_token_usage(force: bool) -> LocalTokenUsage {
-    static CACHE: OnceLock<Mutex<Option<TimedLocalTokenUsage>>> = OnceLock::new();
-    cached_local_token_usage(
-        CACHE.get_or_init(|| Mutex::new(None)),
-        force,
-        load_codex_local_token_usage,
-    )
-}
-
-fn cached_claude_local_token_usage(force: bool) -> LocalTokenUsage {
-    static CACHE: OnceLock<Mutex<Option<TimedLocalTokenUsage>>> = OnceLock::new();
-    cached_local_token_usage(
-        CACHE.get_or_init(|| Mutex::new(None)),
-        force,
-        load_claude_local_token_usage,
-    )
-}
-
-fn cached_local_token_usage(
-    cache: &Mutex<Option<TimedLocalTokenUsage>>,
-    force: bool,
-    load: fn() -> LocalTokenUsage,
-) -> LocalTokenUsage {
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !force {
-        if let Some(cached) = cache.as_ref() {
-            if cached.updated_at.elapsed() < LOCAL_HISTORY_REFRESH_INTERVAL {
-                return cached.value.clone();
-            }
-        }
-    }
-    let value = load();
-    *cache = Some(TimedLocalTokenUsage {
-        updated_at: Instant::now(),
-        value: value.clone(),
-    });
-    value
-}
-
-fn summarize_local_token_usage(
-    days: &BTreeMap<String, LocalDayUsage>,
-    models: &HashMap<String, LocalModelUsage>,
-) -> Option<(Option<TokenUsageSummary>, Vec<DailyUsagePoint>)> {
-    if days.is_empty() {
-        return None;
-    }
-
-    let current_day = days.iter().next_back().map(|(_, usage)| usage);
-    let total_tokens = days.values().map(|usage| usage.total_tokens).sum::<i64>();
-    let cost_seen = days.values().any(|usage| usage.cost_seen);
-    let total_cost = days.values().map(|usage| usage.cost_usd).sum::<f64>();
-    let top_model = top_local_model(models);
-    let daily_usage = days
-        .iter()
-        .map(|(day_key, usage)| DailyUsagePoint {
-            day_key: day_key.clone(),
-            total_tokens: (usage.total_tokens > 0).then_some(usage.total_tokens),
-            cost_usd: usage.cost_seen.then_some(usage.cost_usd),
-        })
-        .collect::<Vec<_>>();
-
-    let token_usage = TokenUsageSummary {
-        session_cost_usd: current_day.and_then(|usage| usage.cost_seen.then_some(usage.cost_usd)),
-        session_tokens: current_day
-            .and_then(|usage| (usage.total_tokens > 0).then_some(usage.total_tokens)),
-        last30_days_cost_usd: cost_seen.then_some(total_cost),
-        last30_days_tokens: (total_tokens > 0).then_some(total_tokens),
-        top_model,
-    };
-
-    Some((Some(token_usage), daily_usage))
-}
-
-// Session transcripts are append-only and the scans above re-run on every
-// refresh tick (every tick on Linux, where no CodexBar cache exists), so
-// re-parsing every line of a month of JSONL each time wastes CPU and disk.
-// Cache each file's parsed entries keyed by (modified, size) and only re-parse
-// files that changed. Entries are cached without a date filter — the 30-day
-// window shifts daily — and filtered per-entry at merge time.
-struct ScanFileCache<T> {
-    modified: Option<SystemTime>,
-    size: u64,
-    entries: Vec<T>,
-}
-
-fn cached_file_entries<'cache, T>(
-    cache: &'cache mut HashMap<PathBuf, ScanFileCache<T>>,
-    path: &Path,
-    parse: fn(&Path) -> Vec<T>,
-) -> &'cache [T] {
-    let (modified, size) = fs::metadata(path)
-        .map(|metadata| (metadata.modified().ok(), metadata.len()))
-        .unwrap_or((None, 0));
-    let fresh = modified.is_some()
-        && cache
-            .get(path)
-            .is_some_and(|entry| entry.modified == modified && entry.size == size);
-    if !fresh {
-        let entries = parse(path);
-        cache.insert(
-            path.to_path_buf(),
-            ScanFileCache {
-                modified,
-                size,
-                entries,
-            },
-        );
-    }
-    cache
-        .get(path)
-        .map(|entry| entry.entries.as_slice())
-        .unwrap_or(&[])
-}
-
-// Drop cache entries for files that fell out of the scan window (or were
-// deleted) so the cache can't grow without bound. `files` must be sorted.
-fn prune_scan_cache<T>(cache: &mut HashMap<PathBuf, ScanFileCache<T>>, files: &[PathBuf]) {
-    cache.retain(|path, _| files.binary_search(path).is_ok());
-}
-
-#[derive(Clone)]
-struct CodexUsageRecord {
-    day_key: String,
-    model: String,
-    tokens: i64,
-    cost: Option<f64>,
-}
-
-#[derive(Clone, Default)]
-struct CodexLineParserState {
-    current_model: String,
-    previous_total: Option<CodexTokenTotals>,
-    last_accepted_timestamp: Option<String>,
-}
-
-struct CodexIncrementalFileCache {
-    modified: Option<SystemTime>,
-    size: u64,
-    offset: u64,
-    entries: Vec<CodexUsageRecord>,
-    parser_state: CodexLineParserState,
-}
-
-fn codex_scan_cache() -> &'static Mutex<HashMap<PathBuf, CodexIncrementalFileCache>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CodexIncrementalFileCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn scan_codex_session_logs(
-    since: NaiveDate,
-    until: NaiveDate,
-    days: &mut BTreeMap<String, LocalDayUsage>,
-    models: &mut HashMap<String, LocalModelUsage>,
-) {
-    let Ok(root) = codex_home_dir().map(|path| path.join("sessions")) else {
-        return;
-    };
-    let mut files = Vec::new();
-    // A session started before midnight keeps appending lines after it, so
-    // admit files dated one day before the window; the per-record day filter
-    // below drops anything still out of range.
-    let file_since = since.pred_opt().unwrap_or(since);
-    // Sessions live at sessions/YYYY/MM/DD/rollout-*.jsonl.
-    collect_session_files(&root, &mut files, 8, &|path: &Path| {
-        codex_session_file_date(path)
-            .map(|date| date >= file_since && date <= until)
-            .unwrap_or(false)
-    });
-    files.sort_by(|lhs, rhs| rhs.cmp(lhs));
-    let mut cache = codex_scan_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.retain(|path, _| files.contains(path));
-    let mut remaining_budget = CODEX_LOCAL_SCAN_BUDGET_BYTES;
-    for path in &files {
-        refresh_codex_scan_cache_entry(&mut cache, path, &mut remaining_budget);
-        let Some(entry) = cache.get(path) else {
-            continue;
-        };
-        for record in &entry.entries {
-            if !day_key_in_range(&record.day_key, since, until) {
-                continue;
-            }
-            record_daily_usage(
-                days,
-                models,
-                &record.day_key,
-                &record.model,
-                record.tokens,
-                record.cost,
-            );
-        }
-    }
-}
-
-fn refresh_codex_scan_cache_entry(
-    cache: &mut HashMap<PathBuf, CodexIncrementalFileCache>,
-    path: &Path,
-    remaining_budget: &mut u64,
-) {
-    let Ok(metadata) = fs::metadata(path) else {
-        cache.remove(path);
-        return;
-    };
-    let modified = metadata.modified().ok();
-    let size = metadata.len();
-    let reset = cache.get(path).is_some_and(|entry| {
-        size < entry.offset || (size == entry.size && entry.modified != modified)
-    });
-    if reset {
-        cache.remove(path);
-    }
-    let entry = cache
-        .entry(path.to_path_buf())
-        .or_insert_with(|| CodexIncrementalFileCache {
-            modified,
-            size,
-            offset: 0,
-            entries: Vec::new(),
-            parser_state: CodexLineParserState::default(),
-        });
-    entry.modified = modified;
-    entry.size = size;
-    if entry.offset >= size || *remaining_budget == 0 {
-        return;
-    }
-
-    let Ok(mut file) = fs::File::open(path) else {
-        return;
-    };
-    if file.seek(SeekFrom::Start(entry.offset)).is_err() {
-        return;
-    }
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    while entry.offset < size && *remaining_budget > 0 {
-        line.clear();
-        let Ok(bytes_read) = reader.read_line(&mut line) else {
-            break;
-        };
-        if bytes_read == 0 {
-            break;
-        }
-        entry.offset = entry.offset.saturating_add(bytes_read as u64);
-        *remaining_budget = remaining_budget.saturating_sub(bytes_read as u64);
-        if let Some(record) = parse_codex_session_line(&line, &mut entry.parser_state) {
-            entry.entries.push(record);
-        }
-    }
-}
-
-// Recursively collect the .jsonl files under `root` that pass `include`; the
-// depth cap just guards against symlink cycles.
-fn collect_session_files<F: Fn(&Path) -> bool>(
-    root: &Path,
-    files: &mut Vec<PathBuf>,
-    max_depth: usize,
-    include: &F,
-) {
-    let Some(remaining_depth) = max_depth.checked_sub(1) else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_session_files(&path, files, remaining_depth, include);
-            continue;
-        }
-
-        if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
-            continue;
-        }
-        if include(&path) {
-            files.push(path);
-        }
-    }
-}
-
-fn parse_codex_session_line(
-    line: &str,
-    state: &mut CodexLineParserState,
-) -> Option<CodexUsageRecord> {
-    if !(line.contains("\"token_count\"")
-        || line.contains("\"turn_context\"")
-        || line.contains("\"usage\""))
-    {
-        return None;
-    }
-    let value = serde_json::from_str::<Value>(line).ok()?;
-    if value.get("type").is_none() {
-        let (totals, model) = codex_bare_usage_from_value(&value)?;
-        let timestamp = value
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .or_else(|| state.last_accepted_timestamp.clone())?;
-        let day_key = local_day_key_from_timestamp(&timestamp)?;
-        let model = model
-            .map(|value| normalize_codex_model(&value))
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "unknown".to_string());
-        let total_input = totals.input.saturating_add(totals.cached);
-        let tokens = total_input.saturating_add(totals.output);
-        if tokens <= 0 {
-            return None;
-        }
-        state.last_accepted_timestamp = Some(timestamp);
-        let pricing_date = NaiveDate::parse_from_str(&day_key, "%Y-%m-%d").ok();
-        let cost = codex_cost_usd_at_date(
-            &model,
-            total_input,
-            totals.cached,
-            totals.output,
-            pricing_date,
-        );
-        return Some(CodexUsageRecord {
-            day_key,
-            model: model.clone(),
-            tokens,
-            cost,
-        });
-    }
-    if value.get("type").and_then(Value::as_str) == Some("turn_context") {
-        if let Some(model) = string_at(&value, &["payload", "model"]) {
-            state.current_model = normalize_codex_model(&model);
-        }
-        return None;
-    }
-    let payload = value.get("payload")?;
-    if payload.get("type").and_then(Value::as_str) != Some("token_count") {
-        return None;
-    }
-    let timestamp = value.get("timestamp").and_then(Value::as_str)?;
-    let day_key = local_day_key_from_timestamp(timestamp)?;
-    let info = payload.get("info").filter(|value| !value.is_null());
-    if state.current_model.is_empty() {
-        if let Some(model) = info.and_then(|info| string_at(info, &["model"])) {
-            state.current_model = normalize_codex_model(&model);
-        }
-    }
-    let total = info
-        .and_then(|info| info.get("total_token_usage"))
-        .map(codex_totals_from_value);
-    let last = info
-        .and_then(|info| info.get("last_token_usage"))
-        .map(codex_totals_from_value);
-    let delta = if let Some(total) = total {
-        if state.previous_total == Some(total) {
-            return None;
-        }
-        if let (Some(previous), Some(last)) = (state.previous_total, last) {
-            if codex_looks_like_stale_regression(total, previous, last) {
-                return None;
-            }
-        }
-        let delta = match (state.previous_total, last) {
-            (Some(previous), Some(last))
-                if total.input >= previous.input
-                    && total.cached >= previous.cached
-                    && total.output >= previous.output =>
-            {
-                let total_delta = total.delta_from(previous);
-                CodexTokenTotals {
-                    input: total_delta.input.min(last.input),
-                    cached: total_delta.cached.min(last.cached),
-                    output: total_delta.output.min(last.output),
-                }
-            }
-            (Some(previous), None) => total.delta_from(previous),
-            (_, Some(last)) => last,
-            (None, None) => total,
-        };
-        state.previous_total = Some(total);
-        delta
-    } else {
-        let last = last?;
-        state.previous_total = Some(state.previous_total.unwrap_or_default().add(last));
-        last
-    };
-    if state.current_model.is_empty() || delta.total_tokens() <= 0 {
-        return None;
-    }
-    state.last_accepted_timestamp = Some(timestamp.to_string());
-    let pricing_date = NaiveDate::parse_from_str(&day_key, "%Y-%m-%d").ok();
-    let cost = codex_cost_usd_at_date(
-        &state.current_model,
-        delta.input,
-        delta.cached,
-        delta.output,
-        pricing_date,
-    );
-    Some(CodexUsageRecord {
-        day_key,
-        model: state.current_model.clone(),
-        tokens: delta.total_tokens(),
-        cost,
-    })
-}
-
-fn codex_looks_like_stale_regression(
-    current: CodexTokenTotals,
-    previous: CodexTokenTotals,
-    last: CodexTokenTotals,
-) -> bool {
-    if current.input >= previous.input
-        && current.cached >= previous.cached
-        && current.output >= previous.output
-    {
-        return false;
-    }
-    let previous_total = previous
-        .input
-        .saturating_add(previous.cached)
-        .saturating_add(previous.output);
-    let current_total = current
-        .input
-        .saturating_add(current.cached)
-        .saturating_add(current.output);
-    let last_total = last
-        .input
-        .saturating_add(last.cached)
-        .saturating_add(last.output);
-    previous_total > 0
-        && current_total > 0
-        && last_total > 0
-        && (current_total.saturating_mul(100) >= previous_total.saturating_mul(98)
-            || current_total.saturating_add(last_total.saturating_mul(2)) >= previous_total)
-}
-
-fn codex_bare_usage_from_value(value: &Value) -> Option<(CodexTokenTotals, Option<String>)> {
-    let usage = value
-        .get("usage")
-        .or_else(|| value.get("data").and_then(|value| value.get("usage")))
-        .or_else(|| value.get("result").and_then(|value| value.get("usage")))
-        .or_else(|| value.get("response").and_then(|value| value.get("usage")))?;
-    let input = first_i64_at(usage, &["input_tokens", "prompt_tokens", "input"])?;
-    let output = first_i64_at(usage, &["output_tokens", "completion_tokens", "output"])?;
-    let cached = first_i64_at(
-        usage,
-        &[
-            "cached_input_tokens",
-            "cache_read_input_tokens",
-            "cached_tokens",
-        ],
-    )
-    .unwrap_or_default()
-    .max(0);
-    let totals = CodexTokenTotals {
-        input: input.max(0).saturating_sub(cached),
-        cached,
-        output: output.max(0),
-    };
-    if totals.input <= 0 && totals.cached <= 0 && totals.output <= 0 {
-        return None;
-    }
-    let model = string_at(value, &["model"])
-        .or_else(|| string_at(value, &["model_name"]))
-        .or_else(|| string_at(value, &["data", "model"]))
-        .or_else(|| string_at(value, &["data", "model_name"]));
-    Some((totals, model))
-}
-
-fn first_i64_at(value: &Value, keys: &[&str]) -> Option<i64> {
-    keys.iter().find_map(|key| i64_at(value, &[*key]))
-}
-
-fn codex_session_file_date(path: &Path) -> Option<NaiveDate> {
-    let filename = path.file_name()?.to_str()?;
-    let date = filename.strip_prefix("rollout-")?.get(..10)?;
-    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
-}
-
-// Claude Code writes session transcripts as JSONL under
-// ~/.claude/projects/<encoded-cwd>/<session-id>.jsonl. Each assistant line
-// carries `message.usage` token counts and `message.model`, so we can estimate
-// Claude cost at API rates the same way CodexBar does for its cached snapshot.
-fn claude_projects_dir() -> Option<PathBuf> {
-    Some(claude_config_root().ok()?.join("projects"))
-}
-
-fn claude_scan_cache() -> &'static Mutex<HashMap<PathBuf, ScanFileCache<ClaudeUsageEntry>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ScanFileCache<ClaudeUsageEntry>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn scan_claude_session_logs(
-    since: NaiveDate,
-    until: NaiveDate,
-    days: &mut BTreeMap<String, LocalDayUsage>,
-    models: &mut HashMap<String, LocalModelUsage>,
-) {
-    let Some(root) = claude_projects_dir() else {
-        return;
-    };
-    let mut files = Vec::new();
-    collect_session_files(&root, &mut files, 8, &|path: &Path| {
-        claude_session_file_in_range(path, since)
-    });
-    files.sort();
-    let mut cache = claude_scan_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    prune_scan_cache(&mut cache, &files);
-    // Claude Code logs each assistant turn several times while it streams: the
-    // early lines carry placeholder usage (a tiny output_tokens count) and a
-    // later line carries the final totals, all under the same (message.id,
-    // requestId). Resumed and forked sessions can also repeat a turn across
-    // files. Keep one entry per id — the one with the largest total, i.e. the
-    // final line — so we neither double count nor keep a partial placeholder.
-    let mut best: HashMap<String, ClaudeUsageEntry> = HashMap::new();
-    for path in &files {
-        let entries = cached_file_entries(&mut cache, path, scan_claude_session_file);
-        merge_claude_usage_entries(entries, since, until, days, models, &mut best);
-    }
-    for entry in best.into_values() {
-        record_daily_usage(
-            days,
-            models,
-            &entry.day_key,
-            &entry.model,
-            entry.tokens,
-            entry.cost,
-        );
-    }
-}
-
-fn merge_claude_usage_entries(
-    entries: &[ClaudeUsageEntry],
-    since: NaiveDate,
-    until: NaiveDate,
-    days: &mut BTreeMap<String, LocalDayUsage>,
-    models: &mut HashMap<String, LocalModelUsage>,
-    best: &mut HashMap<String, ClaudeUsageEntry>,
-) {
-    for entry in entries {
-        if !day_key_in_range(&entry.day_key, since, until) {
-            continue;
-        }
-        match entry.dedup_key.as_ref() {
-            // Keyed lines are deduped globally; keep the largest (final) total.
-            Some(key) => {
-                let replace = match best.get(key) {
-                    Some(existing) => entry.tokens > existing.tokens,
-                    None => true,
-                };
-                if replace {
-                    best.insert(key.clone(), entry.clone());
-                }
-            }
-            // Without ids we can't dedupe, so count each line as it arrives.
-            None => record_daily_usage(
-                days,
-                models,
-                &entry.day_key,
-                &entry.model,
-                entry.tokens,
-                entry.cost,
-            ),
-        }
-    }
-}
-
-// Filenames are session UUIDs, not dates, so bound the work by the file's
-// last-modified time: a file untouched since before the window can't hold
-// any in-range lines. Per-line timestamps still gate what we count.
-fn claude_session_file_in_range(path: &Path, since: NaiveDate) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return true;
-    };
-    let Ok(modified) = metadata.modified() else {
-        return true;
-    };
-    let modified: DateTime<Utc> = modified.into();
-    modified.with_timezone(&Local).date_naive() >= since
-}
-
-fn scan_claude_session_file(path: &Path) -> Vec<ClaudeUsageEntry> {
-    let mut entries = Vec::new();
-    let Ok(file) = fs::File::open(path) else {
-        return entries;
-    };
-    let reader = BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
-        // Parse with an open date range: the caller caches these entries across
-        // refresh ticks and applies the (shifting) 30-day window itself.
-        if let Some(entry) = parse_claude_usage_line(&line, NaiveDate::MIN, NaiveDate::MAX) {
-            entries.push(entry);
-        }
-    }
-    entries
-}
-
-#[derive(Clone)]
-struct ClaudeUsageEntry {
-    day_key: String,
-    model: String,
-    tokens: i64,
-    cost: Option<f64>,
-    dedup_key: Option<String>,
-}
-
-fn parse_claude_usage_line(
-    line: &str,
-    since: NaiveDate,
-    until: NaiveDate,
-) -> Option<ClaudeUsageEntry> {
-    if !line.contains("\"usage\"") {
-        return None;
-    }
-    let value = serde_json::from_str::<Value>(line).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("assistant") {
-        return None;
-    }
-    let message = value.get("message")?;
-    let usage = message.get("usage").filter(|value| !value.is_null())?;
-
-    let timestamp = value.get("timestamp").and_then(Value::as_str)?;
-    let day_key = local_day_key_from_timestamp(timestamp)?;
-    if !day_key_in_range(&day_key, since, until) {
-        return None;
-    }
-
-    let model = normalize_claude_model(&string_at(message, &["model"]).unwrap_or_default());
-    if model.is_empty() {
-        return None;
-    }
-
-    let input = i64_at(usage, &["input_tokens"]).unwrap_or_default().max(0);
-    let cache_read = i64_at(usage, &["cache_read_input_tokens"])
-        .unwrap_or_default()
-        .max(0);
-    let cache_creation = i64_at(usage, &["cache_creation_input_tokens"])
-        .unwrap_or_default()
-        .max(0);
-    let output = i64_at(usage, &["output_tokens"]).unwrap_or_default().max(0);
-    let tokens = input
-        .saturating_add(cache_read)
-        .saturating_add(cache_creation)
-        .saturating_add(output);
-    if tokens <= 0 {
-        return None;
-    }
-
-    let cost = claude_cost_usd(&model, input, cache_read, cache_creation, output);
-    let dedup_key = match (
-        string_at(message, &["id"]),
-        string_at(&value, &["requestId"]),
-    ) {
-        (Some(message_id), Some(request_id)) => Some(format!("{message_id}:{request_id}")),
-        _ => None,
-    };
-
-    Some(ClaudeUsageEntry {
-        day_key,
-        model,
-        tokens,
-        cost,
-        dedup_key,
-    })
-}
-
-fn local_day_key_from_timestamp(timestamp: &str) -> Option<String> {
-    DateTime::parse_from_rfc3339(timestamp).ok().map(|date| {
-        date.with_timezone(&Local)
-            .date_naive()
-            .format("%Y-%m-%d")
-            .to_string()
-    })
-}
-
-fn codex_totals_from_value(value: &Value) -> CodexTokenTotals {
-    let cached_input = i64_at(value, &["cached_input_tokens"])
-        .unwrap_or_default()
-        .max(0);
-    let cache_read_input = i64_at(value, &["cache_read_input_tokens"])
-        .unwrap_or_default()
-        .max(0);
-    CodexTokenTotals {
-        input: i64_at(value, &["input_tokens"]).unwrap_or_default().max(0),
-        cached: cached_input.max(cache_read_input),
-        output: i64_at(value, &["output_tokens"]).unwrap_or_default().max(0),
-    }
-}
-
-fn i64_at(value: &Value, keys: &[&str]) -> Option<i64> {
-    let mut current = value;
-    for key in keys {
-        current = current.get(*key)?;
-    }
-
-    current
-        .as_i64()
-        .or_else(|| current.as_u64().and_then(|value| i64::try_from(value).ok()))
-        .or_else(|| current.as_f64().map(|value| value.round() as i64))
-}
-
-fn record_daily_usage(
-    days: &mut BTreeMap<String, LocalDayUsage>,
-    models: &mut HashMap<String, LocalModelUsage>,
-    day_key: &str,
-    model: &str,
-    tokens: i64,
-    cost_usd: Option<f64>,
-) {
-    let tokens = tokens.max(0);
-    let day = days.entry(day_key.to_string()).or_default();
-    day.total_tokens = day.total_tokens.saturating_add(tokens);
-
-    let model_usage = models.entry(model.to_string()).or_default();
-    model_usage.total_tokens = model_usage.total_tokens.saturating_add(tokens);
-
-    if let Some(cost_usd) = finite_non_negative(cost_usd) {
-        day.cost_usd += cost_usd;
-        day.cost_seen = true;
-        model_usage.cost_usd += cost_usd;
-        model_usage.cost_seen = true;
-    }
-}
-
-fn finite_non_negative(value: Option<f64>) -> Option<f64> {
-    value.filter(|value| value.is_finite() && *value >= 0.0)
-}
-
-fn day_key_in_range(day_key: &str, since: NaiveDate, until: NaiveDate) -> bool {
-    NaiveDate::parse_from_str(day_key, "%Y-%m-%d")
-        .map(|date| date >= since && date <= until)
-        .unwrap_or(false)
-}
-
-fn top_local_model(models: &HashMap<String, LocalModelUsage>) -> Option<String> {
-    models
-        .iter()
-        .filter(|(_, usage)| usage.total_tokens > 0 || usage.cost_seen)
-        .max_by(
-            |(lhs_model, lhs), (rhs_model, rhs)| match (lhs.cost_seen, rhs.cost_seen) {
-                (true, true) => lhs
-                    .cost_usd
-                    .partial_cmp(&rhs.cost_usd)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| lhs.total_tokens.cmp(&rhs.total_tokens))
-                    .then_with(|| rhs_model.cmp(lhs_model)),
-                (true, false) => std::cmp::Ordering::Greater,
-                (false, true) => std::cmp::Ordering::Less,
-                (false, false) => lhs
-                    .total_tokens
-                    .cmp(&rhs.total_tokens)
-                    .then_with(|| rhs_model.cmp(lhs_model)),
-            },
-        )
-        .map(|(model, _)| model.clone())
-}
-
-fn normalize_codex_model(raw: &str) -> String {
-    let mut model = raw.trim();
-    if let Some(stripped) = model.strip_prefix("openai/") {
-        model = stripped;
-    }
-    if model == "gpt-5.6" {
-        return "gpt-5.6-sol".to_string();
-    }
-    if codex_model_pricing_exact(model).is_some() {
-        return model.to_string();
-    }
-    if let Some(base) = strip_codex_dated_suffix(model) {
-        if codex_model_pricing_exact(base).is_some() {
-            return base.to_string();
-        }
-    }
-    model.to_string()
-}
-
-fn strip_codex_dated_suffix(model: &str) -> Option<&str> {
-    let bytes = model.as_bytes();
-    if bytes.len() < 11 {
-        return None;
-    }
-    let start = bytes.len() - 11;
-    let suffix = &bytes[start..];
-    let matches = suffix[0] == b'-'
-        && suffix[1..5].iter().all(u8::is_ascii_digit)
-        && suffix[5] == b'-'
-        && suffix[6..8].iter().all(u8::is_ascii_digit)
-        && suffix[8] == b'-'
-        && suffix[9..11].iter().all(u8::is_ascii_digit);
-    matches.then_some(&model[..start])
-}
-
-fn codex_cost_usd_at_date(
-    model: &str,
-    input_tokens: i64,
-    cached_input_tokens: i64,
-    output_tokens: i64,
-    pricing_date: Option<NaiveDate>,
-) -> Option<f64> {
-    let normalized = normalize_codex_model(model);
-    let pricing = codex_model_pricing_for_date(&normalized, pricing_date)?;
-    let input_tokens = input_tokens.max(0);
-    let cached = cached_input_tokens.max(0).min(input_tokens);
-    let non_cached = input_tokens.saturating_sub(cached);
-    let output_tokens = output_tokens.max(0);
-    let cached_rate = pricing.cache_rate.unwrap_or(pricing.input_rate);
-    let uses_long_context = pricing
-        .threshold_tokens
-        .is_some_and(|threshold| input_tokens > threshold);
-    let input_rate = if uses_long_context {
-        pricing
-            .input_rate_above_threshold
-            .unwrap_or(pricing.input_rate)
-    } else {
-        pricing.input_rate
-    };
-    let cached_input_rate = if uses_long_context {
-        pricing.cache_rate_above_threshold.unwrap_or(cached_rate)
-    } else {
-        cached_rate
-    };
-    let output_rate = if uses_long_context {
-        pricing
-            .output_rate_above_threshold
-            .unwrap_or(pricing.output_rate)
-    } else {
-        pricing.output_rate
-    };
-
-    Some(
-        non_cached as f64 * input_rate
-            + cached as f64 * cached_input_rate
-            + output_tokens as f64 * output_rate,
-    )
-}
-
-fn codex_model_pricing_for_date(
-    model: &str,
-    pricing_date: Option<NaiveDate>,
-) -> Option<CodexModelPricing> {
-    let cutoff = NaiveDate::from_ymd_opt(2026, 7, 30).expect("valid GPT-5.6 cutoff date");
-    if pricing_date.is_some_and(|date| date < cutoff) {
-        return match model {
-            "gpt-5.6-terra" => Some(CodexModelPricing {
-                input_rate: 2.5e-6,
-                output_rate: 1.5e-5,
-                cache_rate: Some(2.5e-7),
-                threshold_tokens: Some(272_000),
-                input_rate_above_threshold: Some(5e-6),
-                output_rate_above_threshold: Some(2.25e-5),
-                cache_rate_above_threshold: Some(5e-7),
-            }),
-            "gpt-5.6-luna" => Some(CodexModelPricing {
-                input_rate: 1e-6,
-                output_rate: 6e-6,
-                cache_rate: Some(1e-7),
-                threshold_tokens: Some(272_000),
-                input_rate_above_threshold: Some(2e-6),
-                output_rate_above_threshold: Some(9e-6),
-                cache_rate_above_threshold: Some(2e-7),
-            }),
-            _ => codex_model_pricing_exact(model),
-        };
-    }
-    codex_model_pricing_exact(model)
-}
-
-fn codex_model_pricing_exact(model: &str) -> Option<CodexModelPricing> {
-    let pricing = match model {
-        "gpt-5" | "gpt-5-codex" | "gpt-5.1" | "gpt-5.1-codex" | "gpt-5.1-codex-max" => {
-            CodexModelPricing {
-                input_rate: 1.25e-6,
-                output_rate: 1e-5,
-                cache_rate: Some(1.25e-7),
-                threshold_tokens: None,
-                input_rate_above_threshold: None,
-                output_rate_above_threshold: None,
-                cache_rate_above_threshold: None,
-            }
-        }
-        "gpt-5-mini" | "gpt-5.1-codex-mini" => CodexModelPricing {
-            input_rate: 2.5e-7,
-            output_rate: 2e-6,
-            cache_rate: Some(2.5e-8),
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5-nano" => CodexModelPricing {
-            input_rate: 5e-8,
-            output_rate: 4e-7,
-            cache_rate: Some(5e-9),
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5-pro" => CodexModelPricing {
-            input_rate: 1.5e-5,
-            output_rate: 1.2e-4,
-            cache_rate: None,
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5.2" | "gpt-5.2-codex" | "gpt-5.3-codex" => CodexModelPricing {
-            input_rate: 1.75e-6,
-            output_rate: 1.4e-5,
-            cache_rate: Some(1.75e-7),
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5.2-pro" => CodexModelPricing {
-            input_rate: 2.1e-5,
-            output_rate: 1.68e-4,
-            cache_rate: None,
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5.3-codex-spark" => CodexModelPricing {
-            input_rate: 0.0,
-            output_rate: 0.0,
-            cache_rate: Some(0.0),
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5.4" => CodexModelPricing {
-            input_rate: 2.5e-6,
-            output_rate: 1.5e-5,
-            cache_rate: Some(2.5e-7),
-            threshold_tokens: Some(272_000),
-            input_rate_above_threshold: Some(5e-6),
-            output_rate_above_threshold: Some(2.25e-5),
-            cache_rate_above_threshold: Some(5e-7),
-        },
-        "gpt-5.4-mini" => CodexModelPricing {
-            input_rate: 7.5e-7,
-            output_rate: 4.5e-6,
-            cache_rate: Some(7.5e-8),
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5.4-nano" => CodexModelPricing {
-            input_rate: 2e-7,
-            output_rate: 1.25e-6,
-            cache_rate: Some(2e-8),
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5.4-pro" | "gpt-5.5-pro" => CodexModelPricing {
-            input_rate: 3e-5,
-            output_rate: 1.8e-4,
-            cache_rate: None,
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_rate_above_threshold: None,
-        },
-        "gpt-5.5" => CodexModelPricing {
-            input_rate: 5e-6,
-            output_rate: 3e-5,
-            cache_rate: Some(5e-7),
-            threshold_tokens: Some(272_000),
-            input_rate_above_threshold: Some(1e-5),
-            output_rate_above_threshold: Some(4.5e-5),
-            cache_rate_above_threshold: Some(1e-6),
-        },
-        "gpt-5.6-sol" => CodexModelPricing {
-            input_rate: 5e-6,
-            output_rate: 3e-5,
-            cache_rate: Some(5e-7),
-            threshold_tokens: Some(272_000),
-            input_rate_above_threshold: Some(1e-5),
-            output_rate_above_threshold: Some(4.5e-5),
-            cache_rate_above_threshold: Some(1e-6),
-        },
-        "gpt-5.6-terra" => CodexModelPricing {
-            input_rate: 2e-6,
-            output_rate: 1.2e-5,
-            cache_rate: Some(2e-7),
-            threshold_tokens: Some(272_000),
-            input_rate_above_threshold: Some(4e-6),
-            output_rate_above_threshold: Some(1.8e-5),
-            cache_rate_above_threshold: Some(4e-7),
-        },
-        "gpt-5.6-luna" => CodexModelPricing {
-            input_rate: 2e-7,
-            output_rate: 1.2e-6,
-            cache_rate: Some(2e-8),
-            threshold_tokens: Some(272_000),
-            input_rate_above_threshold: Some(4e-7),
-            output_rate_above_threshold: Some(1.8e-6),
-            cache_rate_above_threshold: Some(4e-8),
-        },
-        _ => return None,
-    };
-    Some(pricing)
-}
-
-fn normalize_claude_model(raw: &str) -> String {
-    let mut model = raw.trim().to_string();
-    if let Some(stripped) = model.strip_prefix("anthropic.") {
-        model = stripped.to_string();
-    }
-    if let Some(last_dot) = model.rfind('.') {
-        let tail = &model[last_dot + 1..];
-        if model.contains("claude-") && tail.starts_with("claude-") {
-            model = tail.to_string();
-        }
-    }
-    if let Some(base) = strip_claude_version_suffix(&model) {
-        model = base.to_string();
-    }
-    if let Some(base) = strip_claude_compact_date_suffix(&model) {
-        if claude_model_pricing_exact(base).is_some() {
-            return base.to_string();
-        }
-    }
-    model
-}
-
-fn strip_claude_version_suffix(model: &str) -> Option<&str> {
-    let start = model.rfind("-v")?;
-    let suffix = &model[start + 2..];
-    let (major, minor) = suffix.split_once(':')?;
-    if !major.is_empty()
-        && !minor.is_empty()
-        && major.bytes().all(|byte| byte.is_ascii_digit())
-        && minor.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Some(&model[..start]);
-    }
-    None
-}
-
-fn strip_claude_compact_date_suffix(model: &str) -> Option<&str> {
-    let bytes = model.as_bytes();
-    if bytes.len() < 9 {
-        return None;
-    }
-    let start = bytes.len() - 9;
-    let suffix = &bytes[start..];
-    (suffix[0] == b'-' && suffix[1..].iter().all(u8::is_ascii_digit)).then_some(&model[..start])
-}
-
-fn claude_cost_usd(
-    model: &str,
-    input_tokens: i64,
-    cache_read_tokens: i64,
-    cache_creation_tokens: i64,
-    output_tokens: i64,
-) -> Option<f64> {
-    let pricing = claude_model_pricing_exact(&normalize_claude_model(model))?;
-    Some(
-        tiered_token_cost(
-            input_tokens,
-            pricing.input_rate,
-            pricing.input_rate_above_threshold,
-            pricing.threshold_tokens,
-        ) + tiered_token_cost(
-            cache_read_tokens,
-            pricing.cache_read_rate,
-            pricing.cache_read_rate_above_threshold,
-            pricing.threshold_tokens,
-        ) + tiered_token_cost(
-            cache_creation_tokens,
-            pricing.cache_creation_rate,
-            pricing.cache_creation_rate_above_threshold,
-            pricing.threshold_tokens,
-        ) + tiered_token_cost(
-            output_tokens,
-            pricing.output_rate,
-            pricing.output_rate_above_threshold,
-            pricing.threshold_tokens,
-        ),
-    )
-}
-
-fn tiered_token_cost(
-    tokens: i64,
-    base_rate: f64,
-    above_threshold_rate: Option<f64>,
-    threshold_tokens: Option<i64>,
-) -> f64 {
-    let tokens = tokens.max(0);
-    let Some(threshold) = threshold_tokens else {
-        return tokens as f64 * base_rate;
-    };
-    let Some(above_threshold_rate) = above_threshold_rate else {
-        return tokens as f64 * base_rate;
-    };
-
-    let below = tokens.min(threshold);
-    let over = tokens.saturating_sub(threshold);
-    below as f64 * base_rate + over as f64 * above_threshold_rate
-}
-
-fn claude_model_pricing_exact(model: &str) -> Option<ClaudeModelPricing> {
-    let pricing = match model {
-        "claude-haiku-4-5-20251001" | "claude-haiku-4-5" => ClaudeModelPricing {
-            input_rate: 1e-6,
-            output_rate: 5e-6,
-            cache_creation_rate: 1.25e-6,
-            cache_read_rate: 1e-7,
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_creation_rate_above_threshold: None,
-            cache_read_rate_above_threshold: None,
-        },
-        "claude-opus-4-5-20251101"
-        | "claude-opus-4-5"
-        | "claude-opus-4-6-20260205"
-        | "claude-opus-4-6"
-        | "claude-opus-4-7"
-        | "claude-opus-4-8" => ClaudeModelPricing {
-            input_rate: 5e-6,
-            output_rate: 2.5e-5,
-            cache_creation_rate: 6.25e-6,
-            cache_read_rate: 5e-7,
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_creation_rate_above_threshold: None,
-            cache_read_rate_above_threshold: None,
-        },
-        "claude-fable-5" | "claude-mythos-5" => ClaudeModelPricing {
-            input_rate: 1e-5,
-            output_rate: 5e-5,
-            cache_creation_rate: 1.25e-5,
-            cache_read_rate: 1e-6,
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_creation_rate_above_threshold: None,
-            cache_read_rate_above_threshold: None,
-        },
-        "claude-sonnet-4-6" => ClaudeModelPricing {
-            input_rate: 3e-6,
-            output_rate: 1.5e-5,
-            cache_creation_rate: 3.75e-6,
-            cache_read_rate: 3e-7,
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_creation_rate_above_threshold: None,
-            cache_read_rate_above_threshold: None,
-        },
-        "claude-sonnet-4-5" | "claude-sonnet-4-5-20250929" | "claude-sonnet-4-20250514" => {
-            ClaudeModelPricing {
-                input_rate: 3e-6,
-                output_rate: 1.5e-5,
-                cache_creation_rate: 3.75e-6,
-                cache_read_rate: 3e-7,
-                threshold_tokens: Some(200_000),
-                input_rate_above_threshold: Some(6e-6),
-                output_rate_above_threshold: Some(2.25e-5),
-                cache_creation_rate_above_threshold: Some(7.5e-6),
-                cache_read_rate_above_threshold: Some(6e-7),
-            }
-        }
-        "claude-opus-4-20250514" | "claude-opus-4-1" => ClaudeModelPricing {
-            input_rate: 1.5e-5,
-            output_rate: 7.5e-5,
-            cache_creation_rate: 1.875e-5,
-            cache_read_rate: 1.5e-6,
-            threshold_tokens: None,
-            input_rate_above_threshold: None,
-            output_rate_above_threshold: None,
-            cache_creation_rate_above_threshold: None,
-            cache_read_rate_above_threshold: None,
-        },
-        _ => return None,
-    };
-    Some(pricing)
 }
 
 fn codex_plan_display_text(raw: &str) -> Option<String> {
@@ -3859,53 +2825,9 @@ fn claude_plan_from_text(raw: Option<&str>) -> Option<&'static str> {
     None
 }
 
-fn rate_window_from_codex(window: &CodexUsageWindow) -> Option<RateWindowDetail> {
-    let used_percent = window.used_percent?;
-    let window_minutes = window
-        .limit_window_seconds
-        .map(|seconds| seconds as f64 / 60.0);
-    let reset_at = window
-        .reset_at
-        .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0));
-    Some(rate_window_detail_from_parts(
-        used_percent,
-        window_minutes,
-        reset_at,
-    ))
-}
-
-fn normalize_codex_rate_windows(
-    primary: Option<RateWindowDetail>,
-    secondary: Option<RateWindowDetail>,
-) -> (Option<RateWindowDetail>, Option<RateWindowDetail>) {
-    match (primary, secondary) {
-        (Some(primary), Some(secondary)) => {
-            let primary_role = codex_window_role(&primary);
-            let secondary_role = codex_window_role(&secondary);
-            match (primary_role, secondary_role) {
-                ("weekly", "session") | ("weekly", "unknown") => (Some(secondary), Some(primary)),
-                _ => (Some(primary), Some(secondary)),
-            }
-        }
-        (Some(window), None) if codex_window_role(&window) == "weekly" => (None, Some(window)),
-        (None, Some(window)) if codex_window_role(&window) != "weekly" => (Some(window), None),
-        other => other,
-    }
-}
-
-fn codex_window_role(window: &RateWindowDetail) -> &'static str {
-    match window.window_minutes.map(|value| value.round() as i64) {
-        Some(300) => "session",
-        Some(10080) => "weekly",
-        Some(43200) => "monthly",
-        _ => "unknown",
-    }
-}
-
 async fn fetch_claude_provider(
     client: &reqwest::Client,
     keychain_access: KeychainAccess,
-    force_local_scan: bool,
 ) -> Result<ProviderUsage, UsageFetchError> {
     // The Keychain path can wait up to 10s on a user prompt; keep that off
     // the async runtime's worker threads.
@@ -3933,20 +2855,11 @@ async fn fetch_claude_provider(
         credentials.rate_limit_tier.as_deref(),
     )
     .or_else(|| Some("Pro".to_string()));
-    // Reading Claude's local session logs walks the filesystem and parses JSONL;
-    // keep that off the async runtime's worker threads (like the Keychain read
-    // above). Automatic local-history scans have a 15-minute energy floor.
-    let local_usage = tauri::async_runtime::spawn_blocking(move || {
-        cached_claude_local_token_usage(force_local_scan)
-    })
-    .await
-    .map_err(|error| UsageFetchError::Message(error.to_string()))?;
-    Ok(claude_provider_from_usage_with_local_usage(
-        usage,
+    Ok(ProviderUsage {
         account_email,
         plan_text,
-        local_usage,
-    ))
+        ..claude_provider_from_usage(usage, Utc::now())
+    })
 }
 
 fn load_claude_credentials(keychain_access: KeychainAccess) -> Result<ClaudeCredentials, String> {
@@ -4040,20 +2953,46 @@ fn claude_credentials_are_expired(credentials: &ClaudeCredentials) -> bool {
     }
 }
 
-async fn fetch_claude_usage(
+async fn request_claude_usage(
     client: &reqwest::Client,
     credentials: &ClaudeCredentials,
-) -> Result<ClaudeOAuthUsageResponse, UsageFetchError> {
-    let response = client
-        .get(CLAUDE_OAUTH_USAGE_URL)
+    with_saved_resets: bool,
+) -> Result<reqwest::Response, UsageFetchError> {
+    // The server offers saved resets only to recent versions of Claude Code.
+    let version = tauri::async_runtime::spawn_blocking(claude_cli_version)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "2.1.0".to_string());
+    let (query, user_agent) = if with_saved_resets {
+        (
+            "?cedar_ember=1",
+            format!("claude-cli/{version} (external, cli)"),
+        )
+    } else {
+        ("", format!("claude-code/{version}"))
+    };
+    client
+        .get(format!("{CLAUDE_OAUTH_USAGE_URL}{query}"))
         .bearer_auth(&credentials.access_token)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header("anthropic-beta", "oauth-2025-04-20")
-        .header(reqwest::header::USER_AGENT, "claude-code/2.1.0")
+        .header(reqwest::header::USER_AGENT, user_agent)
         .send()
         .await
-        .map_err(|error| UsageFetchError::Message(error.to_string()))?;
+        .map_err(|error| UsageFetchError::Message(error.to_string()))
+}
+
+async fn fetch_claude_usage(
+    client: &reqwest::Client,
+    credentials: &ClaudeCredentials,
+) -> Result<ClaudeOAuthUsageResponse, UsageFetchError> {
+    let mut response = request_claude_usage(client, credentials, true).await?;
+    // Accounts that may not ask for saved resets still get the plain usage.
+    if matches!(response.status().as_u16(), 400 | 403) {
+        response = request_claude_usage(client, credentials, false).await?;
+    }
 
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -4111,109 +3050,103 @@ async fn fetch_claude_profile_email(
     Ok(non_empty_owned(email))
 }
 
-#[cfg(test)]
-fn claude_provider_from_usage(response: ClaudeOAuthUsageResponse) -> ProviderUsage {
-    claude_provider_from_usage_with_local_usage(response, None, Some("Pro".to_string()), None)
-}
-
-fn claude_provider_from_usage_with_local_usage(
+fn claude_provider_from_usage(
     response: ClaudeOAuthUsageResponse,
-    account_email: Option<String>,
-    plan_text: Option<String>,
-    local_usage: Option<(Option<TokenUsageSummary>, Vec<DailyUsagePoint>)>,
+    now: DateTime<Utc>,
 ) -> ProviderUsage {
-    let (token_usage, daily_usage) = local_usage.unwrap_or((None, Vec::new()));
-    let five_hour = response
-        .five_hour
-        .as_ref()
-        .and_then(|window| rate_window_from_claude(window, Some(5.0 * 60.0)));
-    let seven_day = response
-        .seven_day
-        .as_ref()
-        .and_then(|window| rate_window_from_claude(window, Some(CLAUDE_WEEK_MINUTES)));
-    let oauth_apps = response
-        .seven_day_oauth_apps
-        .as_ref()
-        .and_then(|window| rate_window_from_claude(window, Some(CLAUDE_WEEK_MINUTES)));
-    let model_weekly = response
-        .seven_day_sonnet
-        .as_ref()
-        .and_then(|window| rate_window_from_claude(window, Some(CLAUDE_WEEK_MINUTES)))
-        .map(|window| ("Sonnet", window))
-        .or_else(|| {
-            response
-                .seven_day_opus
-                .as_ref()
-                .and_then(|window| rate_window_from_claude(window, Some(CLAUDE_WEEK_MINUTES)))
-                .map(|window| ("Opus", window))
-        });
-
-    // Each window fills at most one slot, and the labels follow the data that
-    // landed in the slot instead of assuming five_hour is always present.
-    let (primary, primary_title, secondary, tertiary) = if five_hour.is_some() {
-        (five_hour, "Session", seven_day, model_weekly)
-    } else if seven_day.is_some() {
-        (seven_day, "Weekly", None, model_weekly)
-    } else if oauth_apps.is_some() {
-        (oauth_apps, "Weekly", None, model_weekly)
-    } else if let Some((title, window)) = model_weekly {
-        (Some(window), title, None, None)
-    } else {
-        (None, "Session", None, None)
+    let weekly = |id: &str, title: &str, window: &Option<ClaudeOAuthWindow>| {
+        claude_usage_row(id, title, CLAUDE_WEEK_MINUTES, window.as_ref()?, now)
     };
-
-    let mut usage_rows = Vec::new();
-    if let Some(window) = primary.as_ref() {
-        usage_rows.push(usage_row_from_window("primary", primary_title, window));
-    }
-    if let Some(window) = secondary.as_ref() {
-        usage_rows.push(usage_row_from_window("secondary", "Weekly", window));
-    }
-    if let Some((title, window)) = tertiary.as_ref() {
-        usage_rows.push(usage_row_from_window("tertiary", title, window));
-    }
-    usage_rows.extend(claude_scoped_weekly_usage_rows(&response.limits));
-    if let Some(window) = response
-        .routines_window()
-        .and_then(|window| rate_window_from_claude(window, Some(CLAUDE_WEEK_MINUTES)))
-    {
-        usage_rows.push(usage_row_from_window(
+    let mut rows = Vec::new();
+    rows.extend(
+        response
+            .five_hour
+            .as_ref()
+            .and_then(|window| claude_usage_row("session", "Session", 300.0, window, now)),
+    );
+    rows.extend(weekly("weekly", "Weekly", &response.seven_day).or_else(|| {
+        // Some accounts only report the limit shared by OAuth apps.
+        rows.is_empty()
+            .then(|| weekly("weekly", "Weekly", &response.seven_day_oauth_apps))
+            .flatten()
+    }));
+    rows.extend(
+        weekly("weekly-sonnet", "Sonnet weekly", &response.seven_day_sonnet)
+            .or_else(|| weekly("weekly-opus", "Opus weekly", &response.seven_day_opus)),
+    );
+    rows.extend(claude_scoped_weekly_usage_rows(&response.limits, now));
+    rows.extend(response.routines_window().and_then(|window| {
+        claude_usage_row(
             "claude-routines",
-            "Daily Routines",
-            &window,
-        ));
-    }
-    if let Some(window) = response.extra_usage.as_ref().and_then(extra_usage_window) {
-        usage_rows.push(usage_row_from_window("extra-usage", "Extra usage", &window));
-    }
-
-    let reset_text = primary
-        .as_ref()
-        .and_then(|window| window.reset_description.clone())
-        .unwrap_or_default();
+            "Daily routines",
+            CLAUDE_WEEK_MINUTES,
+            window,
+            now,
+        )
+    }));
+    rows.extend(
+        response
+            .extra_usage
+            .as_ref()
+            .and_then(|extra| claude_extra_usage_row(extra, now)),
+    );
 
     ProviderUsage {
-        name: "Claude".to_string(),
-        account_email,
-        plan_text,
-        session_left_percent: primary.as_ref().and_then(|window| window.percent_left),
-        weekly_left_percent: secondary.as_ref().and_then(|window| window.percent_left),
-        reset_text,
-        updated_at: Some(now_iso_string()),
-        usage_rows,
-        primary,
-        secondary,
-        tertiary: tertiary.map(|(_, window)| window),
-        credits_remaining: None,
-        code_review_remaining_percent: None,
-        token_usage,
-        daily_usage,
-        stale: false,
-        error: None,
+        saved_resets: response
+            .cedar_ember
+            .as_ref()
+            .and_then(|block| claude_saved_resets(block, now)),
+        ..ProviderUsage::read("Claude", rows, now)
     }
 }
 
-fn claude_scoped_weekly_usage_rows(limits: &[ClaudeOAuthLimit]) -> Vec<UsageRow> {
+fn claude_usage_row(
+    id: &str,
+    title: &str,
+    window_minutes: f64,
+    window: &ClaudeOAuthWindow,
+    now: DateTime<Utc>,
+) -> Option<UsageRow> {
+    Some(UsageRow::new(
+        id,
+        title,
+        window.utilization?,
+        Some(window_minutes),
+        window.resets_at.as_deref().and_then(parse_rfc3339_datetime),
+        now,
+    ))
+}
+
+/// Counts the grants that can be used now. One that is malformed is skipped,
+/// since nothing in it can be trusted.
+fn claude_saved_resets(block: &Value, now: DateTime<Utc>) -> Option<SavedResets> {
+    if block.get("eligible")?.as_bool() != Some(true) {
+        return None;
+    }
+    // `Err` stands for a date that is present but unreadable.
+    let date_at = |grant: &Value, key: &str| match grant.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .and_then(parse_rfc3339_datetime)
+            .map(Some)
+            .ok_or(()),
+    };
+    let grants = block.get("grants")?.as_array()?.iter().filter_map(|grant| {
+        let left = u32::try_from(grant.get("resets_left")?.as_u64()?).ok()?;
+        let starts_at = date_at(grant, "starts_at").ok()?;
+        let ends_at = date_at(grant, "ends_at").ok()?;
+        let is_paused = grant.get("paused")?.as_bool()?;
+        let has_started = starts_at.is_none_or(|starts_at| starts_at <= now);
+        (!is_paused && has_started).then_some((left, ends_at))
+    });
+    saved_resets(grants, now)
+}
+
+fn claude_scoped_weekly_usage_rows(
+    limits: &[ClaudeOAuthLimit],
+    now: DateTime<Utc>,
+) -> Vec<UsageRow> {
     let mut seen_ids = HashSet::new();
     limits
         .iter()
@@ -4247,15 +3180,13 @@ fn claude_scoped_weekly_usage_rows(limits: &[ClaudeOAuthLimit]) -> Vec<UsageRow>
                 return None;
             }
 
-            let window = rate_window_detail_from_parts(
+            Some(UsageRow::new(
+                id,
+                format!("{model_name} weekly"),
                 percent,
                 Some(CLAUDE_WEEK_MINUTES),
                 limit.resets_at.as_deref().and_then(parse_rfc3339_datetime),
-            );
-            Some(usage_row_from_window(
-                &id,
-                &format!("{model_name} only"),
-                &window,
+                now,
             ))
         })
         .collect()
@@ -4289,20 +3220,7 @@ fn claude_limit_slug(value: &str) -> String {
     slug
 }
 
-fn rate_window_from_claude(
-    window: &ClaudeOAuthWindow,
-    window_minutes: Option<f64>,
-) -> Option<RateWindowDetail> {
-    let used_percent = window.utilization?;
-    let reset_at = window.resets_at.as_deref().and_then(parse_rfc3339_datetime);
-    Some(rate_window_detail_from_parts(
-        used_percent,
-        window_minutes,
-        reset_at,
-    ))
-}
-
-fn extra_usage_window(extra: &ClaudeExtraUsage) -> Option<RateWindowDetail> {
+fn claude_extra_usage_row(extra: &ClaudeExtraUsage, now: DateTime<Utc>) -> Option<UsageRow> {
     if extra.is_enabled != Some(true) {
         return None;
     }
@@ -4311,22 +3229,17 @@ fn extra_usage_window(extra: &ClaudeExtraUsage) -> Option<RateWindowDetail> {
         let limit = extra.monthly_limit?;
         (limit > 0.0).then_some((used / limit) * 100.0)
     })?;
-    Some(RateWindowDetail {
-        used_percent: Some(clamp_percent(used_percent)),
-        percent_left: Some(clamp_percent(100.0 - used_percent)),
-        window_minutes: None,
-        resets_at: None,
-        reset_description: extra.currency.as_ref().and_then(|currency| {
-            let used = extra.used_credits?;
-            let limit = extra.monthly_limit?;
-            let (used, limit) = normalize_claude_extra_usage_amounts(used, limit);
-            Some(format!(
-                "Monthly cap: {} / {}",
-                format_currency_amount(used, currency),
-                format_currency_amount(limit, currency)
-            ))
-        }),
-    })
+    let amounts = extra.currency.as_ref().and_then(|currency| {
+        let (used, limit) =
+            normalize_claude_extra_usage_amounts(extra.used_credits?, extra.monthly_limit?);
+        Some(format!(
+            "{} of {}",
+            format_currency_amount(used, currency),
+            format_currency_amount(limit, currency)
+        ))
+    });
+    let row = UsageRow::new("extra-usage", "Extra usage", used_percent, None, None, now);
+    Some(row.with_detail(amounts))
 }
 
 fn normalize_claude_extra_usage_amounts(used: f64, limit: f64) -> (f64, f64) {
@@ -4342,55 +3255,6 @@ fn format_currency_amount(value: f64, currency: &str) -> String {
         other if !other.is_empty() => format!("{value:.2} {other}"),
         _ => format!("{value:.2}"),
     }
-}
-
-fn rate_window_detail_from_parts(
-    used_percent: f64,
-    window_minutes: Option<f64>,
-    resets_at: Option<DateTime<Utc>>,
-) -> RateWindowDetail {
-    RateWindowDetail {
-        used_percent: Some(clamp_percent(used_percent)),
-        percent_left: Some(clamp_percent(100.0 - used_percent)),
-        window_minutes,
-        resets_at: resets_at.map(|date| date.to_rfc3339_opts(SecondsFormat::Secs, true)),
-        reset_description: resets_at.map(reset_countdown_description),
-    }
-}
-
-fn usage_row_from_window(id: &str, title: &str, window: &RateWindowDetail) -> UsageRow {
-    UsageRow {
-        id: id.to_string(),
-        title: title.to_string(),
-        percent_left: window.percent_left,
-        reset_text: window.reset_description.clone(),
-    }
-}
-
-fn reset_countdown_description(date: DateTime<Utc>) -> String {
-    let seconds = date.signed_duration_since(Utc::now()).num_seconds();
-    if seconds <= 0 {
-        return "now".to_string();
-    }
-
-    let total_minutes = ((seconds as f64) / 60.0).ceil().max(1.0) as i64;
-    let days = total_minutes / (24 * 60);
-    let hours = (total_minutes / 60) % 24;
-    let minutes = total_minutes % 60;
-
-    if days > 0 {
-        if hours > 0 {
-            return format!("in {days}d {hours}h");
-        }
-        return format!("in {days}d");
-    }
-    if hours > 0 {
-        if minutes > 0 {
-            return format!("in {hours}h {minutes}m");
-        }
-        return format!("in {hours}h");
-    }
-    format!("in {total_minutes}m")
 }
 
 fn parse_rfc3339_datetime(value: &str) -> Option<DateTime<Utc>> {
@@ -4483,14 +3347,14 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
-    refresh_tray_menu(app);
+    refresh_tray_menu(app, None);
 }
 
 fn hide_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
-    refresh_tray_menu(app);
+    refresh_tray_menu(app, None);
 }
 
 fn toggle_main_window(app: &tauri::AppHandle) {
@@ -4566,9 +3430,7 @@ fn commit_widget_scale(app: AppHandle, scale: f64) -> Result<(), String> {
         }
     }
     write_widget_settings(&settings)?;
-    let _ = app.emit_to("main", "settings-changed", &settings);
-    let _ = app.emit_to("settings", "settings-changed", &settings);
-    sync_tray_title_from_current_snapshot(&app);
+    let _ = app.emit("settings-changed", &settings);
     Ok(())
 }
 
@@ -4617,84 +3479,90 @@ fn get_scale_bounds() -> ScaleBounds {
     }
 }
 
-fn sync_tray_title_from_response(app: &AppHandle, response: &UsageSnapshotResponse) {
+fn sync_tray_from_stored_snapshot(app: &AppHandle) {
+    let providers = read_collected_usage_snapshot_file()
+        .ok()
+        .flatten()
+        .map(|snapshot| snapshot.providers)
+        .unwrap_or_default();
+    sync_tray(app, &providers);
+}
+
+fn sync_tray(app: &AppHandle, providers: &[ProviderUsage]) {
     let settings = read_widget_settings().unwrap_or_default();
-    if response.status == "ready" {
-        set_tray_usage(app, &settings, Some(&response.providers));
-    } else {
-        set_tray_usage(app, &settings, None);
-    }
-}
-
-fn sync_tray_title_from_current_snapshot(app: &AppHandle) {
-    let settings = read_widget_settings().unwrap_or_default();
-    let Ok(candidate) = usage_snapshot_candidate() else {
-        set_tray_usage(app, &settings, None);
-        return;
+    let title = tray_usage_title(providers, settings.quota_display);
+    let icon = match settings.toolbar_display {
+        ToolbarDisplay::Text => None,
+        ToolbarDisplay::Bars => tray_usage_bar_icon(providers, settings.quota_display),
     };
-    let path_text = candidate.path.to_string_lossy().into_owned();
-    let Ok(contents) = fs::read_to_string(&candidate.path) else {
-        set_tray_usage(app, &settings, None);
-        return;
-    };
-
-    let response = parse_lilimit_snapshot(&contents, &path_text, candidate.source);
-    sync_tray_title_from_response(app, &response);
-}
-
-fn set_tray_usage(app: &AppHandle, settings: &WidgetSettings, providers: Option<&[ProviderUsage]>) {
-    match settings.toolbar_display {
-        ToolbarDisplay::Text => set_tray_usage_title(app, providers.and_then(tray_usage_title)),
-        ToolbarDisplay::Bars => {
-            if let Some(providers) = providers {
-                if let Some(icon) = tray_usage_bar_icon(providers) {
-                    set_tray_usage_icon(app, icon, tray_usage_title(providers));
-                    return;
-                }
-            }
-
-            set_tray_usage_title(app, None);
-        }
+    match icon {
+        Some(icon) => set_tray_usage_icon(app, icon, title),
+        None => set_tray_usage_title(
+            app,
+            title.filter(|_| settings.toolbar_display == ToolbarDisplay::Text),
+        ),
     }
+    let now = Utc::now();
+    refresh_tray_menu(
+        app,
+        Some(
+            providers
+                .iter()
+                .map(|provider| tray_usage_line(provider, settings.quota_display, now))
+                .collect(),
+        ),
+    );
 }
 
-fn tray_usage_title(providers: &[ProviderUsage]) -> Option<String> {
+fn tray_usage_title(providers: &[ProviderUsage], display: QuotaDisplay) -> Option<String> {
     let parts = providers
         .iter()
         .filter_map(|provider| {
-            let used_percent = provider_tray_used_percent(provider)?;
-            Some(format!(
-                "{} {}%",
-                provider.name,
-                used_percent.round() as i64
-            ))
+            let percent = display.percent(provider.headline()?.percent_left?);
+            Some(format!("{} {}%", provider.name, percent.round()))
         })
         .collect::<Vec<_>>();
 
     (!parts.is_empty()).then(|| parts.join("  "))
 }
 
-fn provider_tray_used_percent(provider: &ProviderUsage) -> Option<f64> {
-    provider
-        .primary
-        .as_ref()
-        .and_then(|window| window.used_percent)
-        .or_else(|| provider.session_left_percent.map(|left| 100.0 - left))
-        .map(clamp_percent)
+/// `Codex: weekly 45% left, resets in 3d 4h`
+fn tray_usage_line(provider: &ProviderUsage, display: QuotaDisplay, now: DateTime<Utc>) -> String {
+    let Some((row, percent_left)) = provider
+        .headline()
+        .and_then(|row| Some((row, row.percent_left?)))
+    else {
+        return format!("{}: no data", provider.name);
+    };
+    let mut line = format!(
+        "{}: {} {}% {}",
+        provider.name,
+        row.title.to_lowercase(),
+        display.percent(percent_left).round(),
+        display.word()
+    );
+    if let Some(resets_at) = row.resets_at.filter(|resets_at| *resets_at > now) {
+        line.push_str(&format!(", resets {}", countdown(resets_at, now)));
+    }
+    if provider.stale {
+        line.push_str(" (old)");
+    }
+    line
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct TrayUsageMetric {
-    used_percent: f64,
+    percent: f64,
     color: [u8; 4],
 }
 
-fn tray_usage_metrics(providers: &[ProviderUsage]) -> Vec<TrayUsageMetric> {
+fn tray_usage_metrics(providers: &[ProviderUsage], display: QuotaDisplay) -> Vec<TrayUsageMetric> {
     providers
         .iter()
         .filter_map(|provider| {
-            provider_tray_used_percent(provider).map(|used_percent| TrayUsageMetric {
-                used_percent,
+            let percent_left = provider.headline()?.percent_left?;
+            Some(TrayUsageMetric {
+                percent: display.percent(percent_left),
                 color: tray_provider_bar_color(&provider.name, provider.stale),
             })
         })
@@ -4704,9 +3572,8 @@ fn tray_usage_metrics(providers: &[ProviderUsage]) -> Vec<TrayUsageMetric> {
 
 fn tray_provider_bar_color(name: &str, stale: bool) -> [u8; 4] {
     let mut color = match name {
-        "Codex" => [90, 213, 140, 255],
-        "Claude" => [214, 126, 91, 255],
-        _ => [130, 170, 210, 255],
+        "Codex" => [27, 163, 194, 255],
+        _ => [220, 125, 90, 255],
     };
     if stale {
         color[3] = 150;
@@ -4714,52 +3581,66 @@ fn tray_provider_bar_color(name: &str, stale: bool) -> [u8; 4] {
     color
 }
 
-fn tray_usage_bar_icon(providers: &[ProviderUsage]) -> Option<Image<'static>> {
-    let metrics = tray_usage_metrics(providers);
+fn tray_usage_bar_icon(
+    providers: &[ProviderUsage],
+    display: QuotaDisplay,
+) -> Option<Image<'static>> {
+    let metrics = tray_usage_metrics(providers, display);
     (!metrics.is_empty()).then(|| render_tray_usage_bar_icon(&metrics))
 }
 
+/// Drawn at twice the size of a menu bar icon, so it stays sharp on dense
+/// displays.
 fn render_tray_usage_bar_icon(metrics: &[TrayUsageMetric]) -> Image<'static> {
-    const WIDTH: u32 = 52;
-    const HEIGHT: u32 = 22;
-    const TRACK_X: u32 = 4;
-    const TRACK_WIDTH: u32 = 44;
+    const WIDTH: u32 = 104;
+    const HEIGHT: u32 = 44;
+    const TRACK_X: u32 = 6;
+    const TRACK_WIDTH: u32 = 92;
 
     let mut rgba = vec![0_u8; (WIDTH * HEIGHT * 4) as usize];
     let rows: &[(u32, u32)] = if metrics.len() == 1 {
-        &[(8, 6)]
+        &[(16, 12)]
     } else {
-        &[(5, 5), (13, 5)]
+        &[(9, 10), (25, 10)]
     };
 
     for (metric, (y, height)) in metrics.iter().zip(rows.iter().copied()) {
-        fill_rect(
-            &mut rgba,
-            WIDTH,
-            TRACK_X,
-            y,
-            TRACK_WIDTH,
-            height,
-            [96, 96, 96, 110],
-        );
-        let fill_width = ((TRACK_WIDTH as f64) * (metric.used_percent / 100.0)).round() as u32;
-        let fill_width = if metric.used_percent > 0.0 {
-            fill_width.max(1)
+        let fill_width = (f64::from(TRACK_WIDTH) * metric.percent / 100.0).round() as u32;
+        let fill_width = if metric.percent > 0.0 {
+            fill_width.clamp(2, TRACK_WIDTH)
         } else {
             0
         };
-        fill_rect(
-            &mut rgba,
-            WIDTH,
-            TRACK_X,
-            y,
-            fill_width.min(TRACK_WIDTH),
-            height,
-            metric.color,
-        );
+        for (width, color) in [
+            (TRACK_WIDTH, [128, 128, 128, 110]),
+            (fill_width, metric.color),
+        ] {
+            fill_rect(&mut rgba, WIDTH, TRACK_X, y, width, height, color);
+        }
+        round_track_ends(&mut rgba, WIDTH, TRACK_X, y, TRACK_WIDTH, height);
     }
 
     Image::new_owned(rgba, WIDTH, HEIGHT)
+}
+
+/// Clears the corners of a track so that both ends are half circles.
+fn round_track_ends(rgba: &mut [u8], image_width: u32, x: u32, y: u32, width: u32, height: u32) {
+    let radius = f64::from(height) / 2.0;
+    for row in 0..height {
+        let from_center = (f64::from(row) + 0.5 - radius).abs();
+        let inset = radius
+            - (radius * radius - from_center * from_center)
+                .max(0.0)
+                .sqrt();
+        for column in 0..height / 2 {
+            // The share of this pixel that lies inside the half circle.
+            let coverage = (f64::from(column) + 1.0 - inset).clamp(0.0, 1.0);
+            for pixel_x in [x + column, x + width - 1 - column] {
+                let alpha = (((y + row) * image_width + pixel_x) * 4 + 3) as usize;
+                rgba[alpha] = (f64::from(rgba[alpha]) * coverage).round() as u8;
+            }
+        }
+    }
 }
 
 fn fill_rect(
@@ -4839,39 +3720,83 @@ fn main_window_is_visible<R: Runtime>(app: &AppHandle<R>) -> bool {
         .unwrap_or(false)
 }
 
-fn toggle_widget_menu_label<R: Runtime>(app: &AppHandle<R>) -> &'static str {
-    if main_window_is_visible(app) {
-        "Hide Widget"
-    } else {
-        "Show Widget"
-    }
-}
-
-fn build_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
-    let toggle = MenuItem::with_id(
-        app,
-        TOGGLE_WIDGET_ID,
-        toggle_widget_menu_label(app),
-        true,
-        None::<&str>,
-    )?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, QUIT_ID, "Quit lilimit", true, None::<&str>)?;
-
-    Menu::with_items(app, &[&toggle, &separator, &quit])
-}
-
-fn refresh_tray_menu(app: &AppHandle) {
+/// Rebuilds the tray menu when its text changed. `usage` is `None` when only
+/// the visibility of the widget may have changed.
+fn refresh_tray_menu(app: &AppHandle, usage: Option<Vec<String>>) {
+    static SHOWN: Mutex<Option<(Vec<String>, bool)>> = Mutex::new(None);
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
-    if let Ok(menu) = build_tray_menu(app) {
+    let is_visible = main_window_is_visible(app);
+    let usage = {
+        let mut shown = SHOWN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let usage = usage
+            .or_else(|| shown.as_ref().map(|(usage, _)| usage.clone()))
+            .unwrap_or_default();
+        let next = Some((usage.clone(), is_visible));
+        if *shown == next {
+            return;
+        }
+        *shown = next;
+        usage
+    };
+    if let Ok(menu) = build_tray_menu(app, &usage, is_visible) {
         let _ = tray.set_menu(Some(menu));
     }
 }
 
+fn build_tray_menu<R: Runtime>(
+    app: &AppHandle<R>,
+    usage: &[String],
+    is_visible: bool,
+) -> tauri::Result<Menu<R>> {
+    let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
+    let menu = Menu::new(app)?;
+    for (index, line) in usage.iter().enumerate() {
+        menu.append(&item(&format!("{SHOW_WIDGET_ID}-{index}"), line)?)?;
+    }
+    if !usage.is_empty() {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    menu.append(&item(
+        TOGGLE_WIDGET_ID,
+        if is_visible {
+            "Hide widget"
+        } else {
+            "Show widget"
+        },
+    )?)?;
+    menu.append(&item(REFRESH_ID, "Refresh now")?)?;
+    menu.append(&item(SETTINGS_ID, "Settings…")?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&item(QUIT_ID, "Quit lilimit")?)?;
+    Ok(menu)
+}
+
+fn handle_tray_menu(app: &AppHandle, id: &str) {
+    match id {
+        TOGGLE_WIDGET_ID => toggle_main_window(app),
+        REFRESH_ID => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = refresh_usage(app).await;
+            });
+        }
+        SETTINGS_ID => {
+            let _ = open_settings_window(app);
+        }
+        QUIT_ID => {
+            flush_pending_window_position(app.state::<Arc<PendingWindowPosition>>().inner());
+            app.exit(0);
+        }
+        _ => show_main_window(app),
+    }
+}
+
 fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    let menu = build_tray_menu(app.handle())?;
+    let menu = build_tray_menu(app.handle(), &[], main_window_is_visible(app.handle()))?;
 
     // macOS can show a text status item. GNOME support depends on the
     // shell/session: X11 and AppIndicator-capable setups are more predictable
@@ -4882,19 +3807,38 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .tooltip("lilimit")
         .menu(&menu)
         .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| {
-            if event.id() == TOGGLE_WIDGET_ID {
-                toggle_main_window(app);
-            } else if event.id() == QUIT_ID {
-                flush_pending_window_position(app.state::<Arc<PendingWindowPosition>>().inner());
-                app.exit(0);
-            }
-        })
+        .on_menu_event(|app, event| handle_tray_menu(app, event.id().as_ref()))
         .build(app)?;
 
-    sync_tray_title_from_current_snapshot(app.handle());
+    sync_tray_from_stored_snapshot(app.handle());
 
     Ok(())
+}
+
+/// Rounds the corners of an undecorated window. The layer of the content view
+/// clips the web view, so no private API is needed.
+#[cfg(target_os = "macos")]
+fn round_window_corners(window: &WebviewWindow) {
+    use objc2_app_kit::{NSColor, NSWindow};
+
+    let Ok(pointer) = window.ns_window() else {
+        return;
+    };
+    // SAFETY: Tauri returns the NSWindow behind this window, which lives as
+    // long as `window`, and `setup` runs on the main thread.
+    let Some(ns_window) = (unsafe { pointer.cast::<NSWindow>().as_ref() }) else {
+        return;
+    };
+    ns_window.setOpaque(false);
+    ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
+    if let Some(view) = ns_window.contentView() {
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            layer.setCornerRadius(WINDOW_CORNER_RADIUS);
+            layer.setMasksToBounds(true);
+        }
+    }
+    ns_window.invalidateShadow();
 }
 
 fn main() {
@@ -4919,7 +3863,14 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 apply_window_settings(&window, &settings, false);
             }
+            #[cfg(target_os = "macos")]
+            for window in app.webview_windows().values() {
+                round_window_corners(window);
+            }
             setup_tray(app)?;
+            notify::prepare();
+            start_history_worker(app.handle().clone());
+            start_refresh_loop(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -4940,8 +3891,10 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            refresh_collected_usage_snapshot,
+            refresh_usage,
             login_provider,
+            open_provider_page,
+            request_alert_permission,
             get_provider_auth_statuses,
             get_usage_snapshot,
             get_widget_settings,
@@ -4961,44 +3914,52 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// All reset times in the fixtures are later than this.
+    fn now() -> DateTime<Utc> {
+        "2099-12-31T22:00:00Z".parse().unwrap()
+    }
+
+    fn codex(json: &str) -> ProviderUsage {
+        codex_provider_from_usage(serde_json::from_str(json).unwrap(), now())
+    }
+
+    fn claude(json: &str) -> ProviderUsage {
+        claude_provider_from_usage(serde_json::from_str(json).unwrap(), now())
+    }
+
+    fn rows(provider: &ProviderUsage) -> Vec<(&str, &str, f64)> {
+        provider
+            .usage_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.id.as_str(),
+                    row.title.as_str(),
+                    row.percent_left.unwrap(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn recent_snapshot_with_failed_provider_is_retried() {
-        let mut snapshot: UsageSnapshotFile = serde_json::from_value(json!({
-            "updatedAt": Utc::now().to_rfc3339(),
-            "providers": [{ "name": "Codex", "stale": false, "error": null }]
-        }))
-        .unwrap();
+    fn refreshes_on_time_and_soon_after_a_window_reset() {
+        let minutes = |minutes: i64| now() + chrono::Duration::minutes(minutes);
+        let due = |last_attempt, next_reset, interval_minutes: u64| {
+            refresh_is_due(last_attempt, next_reset, now(), || {
+                Duration::from_secs(interval_minutes * 60)
+            })
+        };
+        assert!(due(None, None, 5));
+        assert!(!due(Some(minutes(-4)), None, 5));
+        assert!(due(Some(minutes(-5)), None, 5));
+        assert!(!due(Some(minutes(-29)), None, 30));
+        assert!(due(Some(minutes(-30)), None, 30));
+        // The clock was set back.
+        assert!(due(Some(minutes(60)), None, 5));
 
-        assert!(snapshot_is_fresh(
-            &snapshot,
-            COLLECTION_REFRESH_INTERVAL,
-            true
-        ));
-
-        snapshot.providers[0].stale = true;
-        assert!(!snapshot_is_fresh(
-            &snapshot,
-            COLLECTION_REFRESH_INTERVAL,
-            true
-        ));
-        assert!(snapshot_is_fresh(
-            &snapshot,
-            COLLECTION_REFRESH_INTERVAL,
-            false
-        ));
-
-        snapshot.providers[0].stale = false;
-        snapshot.providers[0].error = Some("error decoding response body".to_string());
-        assert!(!snapshot_is_fresh(
-            &snapshot,
-            COLLECTION_REFRESH_INTERVAL,
-            true
-        ));
-        assert!(snapshot_is_fresh(
-            &snapshot,
-            COLLECTION_REFRESH_INTERVAL,
-            false
-        ));
+        assert!(due(Some(minutes(-3)), Some(minutes(-1)), 30));
+        assert!(!due(Some(minutes(-1)), Some(minutes(-1)), 30));
+        assert!(!due(Some(minutes(-3)), Some(minutes(1)), 30));
     }
 
     #[test]
@@ -5065,349 +4026,323 @@ mod tests {
 
     #[test]
     fn maps_codex_oauth_usage_to_lilimit_provider() {
-        let json = r#"{
-          "email": "dev@example.com",
-          "plan_type": "prolite",
-          "rate_limit": {
-            "primary_window": {
-              "used_percent": 25,
-              "reset_at": 4102444800,
-              "limit_window_seconds": 18000
-            },
-            "secondary_window": {
-              "used_percent": 40,
-              "reset_at": 4103049600,
-              "limit_window_seconds": 604800
-            }
-          },
-          "credits": { "balance": "12.5" }
-        }"#;
-        let response: CodexUsageApiResponse = serde_json::from_str(json).unwrap();
-        let provider = codex_provider_from_usage_with_local_usage(response, None);
+        let provider = codex(
+            r#"{
+              "email": "dev@example.com",
+              "plan_type": "prolite",
+              "rate_limit": {
+                "primary_window": {
+                  "used_percent": 25,
+                  "reset_at": 4102444800,
+                  "limit_window_seconds": 18000
+                },
+                "secondary_window": {
+                  "used_percent": 40,
+                  "reset_at": 4102963200,
+                  "limit_window_seconds": 604800
+                }
+              },
+              "credits": { "balance": "12.5" }
+            }"#,
+        );
 
         assert_eq!(provider.name, "Codex");
         assert_eq!(provider.account_email.as_deref(), Some("dev@example.com"));
         assert_eq!(provider.plan_text.as_deref(), Some("Pro 5x"));
-        assert_eq!(provider.session_left_percent, Some(75.0));
-        assert_eq!(provider.weekly_left_percent, Some(60.0));
         assert_eq!(provider.credits_remaining, Some(12.5));
-        assert_eq!(provider.usage_rows.len(), 2);
-        assert_eq!(provider.usage_rows[0].id, "session");
+        assert_eq!(
+            rows(&provider),
+            [("session", "Session", 75.0), ("weekly", "Weekly", 60.0)]
+        );
+        assert_eq!(provider.headline_id.as_deref(), Some("weekly"));
+        let session = &provider.usage_rows[0];
+        assert_eq!(session.window_minutes, Some(300.0));
+        assert_eq!(
+            session.resets_at,
+            Some("2100-01-01T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(session.pace.unwrap().expected_used_percent, 60.0);
+        assert!(!provider.stale);
+        assert!(provider.error.is_none());
+    }
+
+    #[test]
+    fn puts_the_codex_session_first() {
+        let provider = codex(
+            r#"{ "rate_limit": {
+              "primary_window": { "used_percent": 1, "limit_window_seconds": 604800 },
+              "secondary_window": { "used_percent": 2, "limit_window_seconds": 18000 }
+            } }"#,
+        );
+        assert_eq!(
+            rows(&provider),
+            [("session", "Session", 98.0), ("weekly", "Weekly", 99.0)]
+        );
     }
 
     #[test]
     fn exhausted_codex_weekly_window_caps_session_until_reset() {
-        let json = r#"{
-          "rate_limit": {
-            "primary_window": {
-              "used_percent": 25,
-              "reset_at": 4102444800,
-              "limit_window_seconds": 18000
-            },
-            "secondary_window": {
-              "used_percent": 100,
-              "reset_at": 4103049600,
-              "limit_window_seconds": 604800
-            }
+        let json = r#"{ "rate_limit": {
+          "primary_window": {
+            "used_percent": 25, "reset_at": 4102444800, "limit_window_seconds": 18000
+          },
+          "secondary_window": {
+            "used_percent": 100, "reset_at": 4102963200, "limit_window_seconds": 604800
           }
-        }"#;
-        let response: CodexUsageApiResponse = serde_json::from_str(json).unwrap();
-        let provider = codex_provider_from_usage_with_local_usage(response, None);
-
-        let capped = normalize_lilimit_provider(provider.clone());
-        assert_eq!(capped.session_left_percent, Some(0.0));
+        } }"#;
+        let capped = codex(json);
         assert_eq!(
-            capped
-                .primary
-                .as_ref()
-                .and_then(|window| window.percent_left),
-            Some(0.0)
+            rows(&capped),
+            [("session", "Session", 0.0), ("weekly", "Weekly", 0.0)]
         );
+        // The session's own reset would not make it usable again.
         assert_eq!(
-            capped
-                .primary
-                .as_ref()
-                .and_then(|window| window.used_percent),
-            Some(100.0)
-        );
-        assert_eq!(
-            capped
-                .usage_rows
-                .iter()
-                .find(|row| row.id == "session")
-                .and_then(|row| row.percent_left),
-            Some(0.0)
+            capped.usage_rows[0].resets_at,
+            capped.usage_rows[1].resets_at
         );
 
-        let mut expired = provider;
-        expired.secondary.as_mut().unwrap().resets_at = Some("1970-01-01T00:00:01Z".to_string());
-        let expired = normalize_lilimit_provider(expired);
-        assert_eq!(expired.session_left_percent, Some(75.0));
+        let after_reset = "2100-02-01T00:00:00Z".parse().unwrap();
+        let expired = codex_provider_from_usage(serde_json::from_str(json).unwrap(), after_reset);
+        assert_eq!(expired.usage_rows[0].percent_left, Some(75.0));
     }
 
     #[test]
     fn maps_claude_oauth_usage_to_lilimit_provider() {
-        let json = r#"{
-          "five_hour": { "utilization": 58, "resets_at": "2100-01-01T00:00:00Z" },
-          "seven_day": { "utilization": 20, "resets_at": "2100-01-08T00:00:00Z" },
-          "seven_day_sonnet": { "utilization": 27, "resets_at": "2100-01-08T00:00:00Z" },
-          "seven_day_routines": { "utilization": 0, "resets_at": "2100-01-08T00:00:00Z" },
-          "limits": [{
-            "kind": "weekly_scoped",
-            "group": "weekly",
-            "percent": 14,
-            "resets_at": "2100-01-08T00:00:00Z",
-            "scope": { "model": { "id": null, "display_name": "Fable" } },
-            "is_active": false
-          }],
-          "extra_usage": {
-            "is_enabled": true,
-            "monthly_limit": 1700,
-            "used_credits": 62,
-            "utilization": 4,
-            "currency": "EUR"
-          }
-        }"#;
-        let response: ClaudeOAuthUsageResponse = serde_json::from_str(json).unwrap();
-        let provider = claude_provider_from_usage(response);
+        let provider = claude(
+            r#"{
+              "five_hour": { "utilization": 58, "resets_at": "2100-01-01T00:00:00Z" },
+              "seven_day": { "utilization": 20, "resets_at": "2100-01-06T00:00:00Z" },
+              "seven_day_sonnet": { "utilization": 27, "resets_at": "2100-01-06T00:00:00Z" },
+              "seven_day_routines": { "utilization": 0, "resets_at": "2100-01-06T00:00:00Z" },
+              "limits": [{
+                "kind": "weekly_scoped",
+                "group": "weekly",
+                "percent": 14,
+                "resets_at": "2100-01-06T00:00:00Z",
+                "scope": { "model": { "id": null, "display_name": "Fable" } },
+                "is_active": false
+              }],
+              "extra_usage": {
+                "is_enabled": true,
+                "monthly_limit": 1700,
+                "used_credits": 62,
+                "utilization": 4,
+                "currency": "EUR"
+              }
+            }"#,
+        );
 
         assert_eq!(provider.name, "Claude");
-        assert_eq!(provider.session_left_percent, Some(42.0));
-        assert_eq!(provider.weekly_left_percent, Some(80.0));
-        assert_eq!(provider.usage_rows.len(), 6);
-        assert!(provider
-            .usage_rows
-            .iter()
-            .any(|row| row.id == "tertiary" && row.title == "Sonnet"));
-        assert!(provider.usage_rows.iter().any(|row| {
-            row.id == "claude-weekly-scoped-fable"
-                && row.title == "Fable only"
-                && row.percent_left == Some(86.0)
-        }));
-        assert!(provider.usage_rows.iter().any(|row| {
-            row.id == "claude-routines"
-                && row.title == "Daily Routines"
-                && row.percent_left == Some(100.0)
-        }));
-        let scoped_index = provider
-            .usage_rows
-            .iter()
-            .position(|row| row.id == "claude-weekly-scoped-fable")
-            .unwrap();
-        let routines_index = provider
-            .usage_rows
-            .iter()
-            .position(|row| row.id == "claude-routines")
-            .unwrap();
-        assert!(scoped_index < routines_index);
-        assert!(provider.usage_rows.iter().any(|row| {
-            row.id == "extra-usage"
-                && row.percent_left == Some(96.0)
-                && row.reset_text.as_deref() == Some("Monthly cap: \u{20ac}0.62 / \u{20ac}17.00")
-        }));
+        assert_eq!(
+            rows(&provider),
+            [
+                ("session", "Session", 42.0),
+                ("weekly", "Weekly", 80.0),
+                ("weekly-sonnet", "Sonnet weekly", 73.0),
+                ("claude-weekly-scoped-fable", "Fable weekly", 86.0),
+                ("claude-routines", "Daily routines", 100.0),
+                ("extra-usage", "Extra usage", 96.0),
+            ]
+        );
+        assert_eq!(
+            provider.usage_rows[5].detail.as_deref(),
+            Some("\u{20ac}0.62 of \u{20ac}17.00")
+        );
+        assert_eq!(provider.saved_resets, None);
     }
 
     #[test]
-    fn does_not_duplicate_seven_day_window_when_five_hour_is_missing() {
-        let json = r#"{
-          "seven_day": { "utilization": 20, "resets_at": "2100-01-08T00:00:00Z" },
-          "seven_day_sonnet": { "utilization": 27, "resets_at": "2100-01-08T00:00:00Z" }
-        }"#;
-        let response: ClaudeOAuthUsageResponse = serde_json::from_str(json).unwrap();
-        let provider = claude_provider_from_usage(response);
-
-        assert_eq!(provider.usage_rows.len(), 2);
-        assert_eq!(provider.usage_rows[0].id, "primary");
-        assert_eq!(provider.usage_rows[0].title, "Weekly");
-        assert_eq!(provider.usage_rows[1].id, "tertiary");
-        assert_eq!(provider.usage_rows[1].title, "Sonnet");
-        assert!(provider.secondary.is_none());
-        assert_eq!(provider.session_left_percent, Some(80.0));
-        assert_eq!(provider.weekly_left_percent, None);
+    fn keeps_claude_window_names_when_five_hour_is_missing() {
+        let provider = claude(
+            r#"{
+              "seven_day": { "utilization": 20, "resets_at": "2100-01-08T00:00:00Z" },
+              "seven_day_sonnet": { "utilization": 27, "resets_at": "2100-01-08T00:00:00Z" }
+            }"#,
+        );
+        assert_eq!(
+            rows(&provider),
+            [
+                ("weekly", "Weekly", 80.0),
+                ("weekly-sonnet", "Sonnet weekly", 73.0)
+            ]
+        );
+        let provider = claude(r#"{ "seven_day_oauth_apps": { "utilization": 20 } }"#);
+        assert_eq!(rows(&provider), [("weekly", "Weekly", 80.0)]);
     }
 
     #[test]
     fn ignores_legacy_design_window_and_null_routines_lane() {
-        let json = r#"{
-          "five_hour": { "utilization": 9, "resets_at": "2100-01-01T00:00:00Z" },
-          "seven_day_omelette": null,
-          "seven_day_cowork": null
-        }"#;
-        let response: ClaudeOAuthUsageResponse = serde_json::from_str(json).unwrap();
-        let provider = claude_provider_from_usage(response);
-
-        assert!(!provider
-            .usage_rows
-            .iter()
-            .any(|row| row.id == "claude-design"));
-        assert!(!provider
-            .usage_rows
-            .iter()
-            .any(|row| row.id == "claude-routines"));
+        let provider = claude(
+            r#"{
+              "five_hour": { "utilization": 9, "resets_at": "2100-01-01T00:00:00Z" },
+              "seven_day_omelette": null,
+              "seven_day_cowork": null
+            }"#,
+        );
+        assert_eq!(rows(&provider), [("session", "Session", 91.0)]);
     }
 
     #[test]
     fn prefers_populated_routines_alias_over_earlier_null_alias() {
-        let json = r#"{
-          "five_hour": { "utilization": 9, "resets_at": "2100-01-01T00:00:00Z" },
-          "seven_day_routines": null,
-          "seven_day_cowork": { "utilization": 14, "resets_at": "2100-01-08T00:00:00Z" }
-        }"#;
-        let response: ClaudeOAuthUsageResponse = serde_json::from_str(json).unwrap();
-        let provider = claude_provider_from_usage(response);
-
-        assert!(provider
-            .usage_rows
-            .iter()
-            .any(|row| { row.id == "claude-routines" && row.percent_left == Some(86.0) }));
-    }
-
-    #[test]
-    fn filters_invalid_duplicate_and_all_models_scoped_limits() {
-        let json = r#"{
-          "five_hour": { "utilization": 9, "resets_at": "2100-01-01T00:00:00Z" },
-          "limits": [
-            {
-              "kind": "weekly_scoped", "group": "weekly", "percent": 14,
-              "scope": { "model": { "id": "claude/fable.5:promo", "display_name": "Fable" } }
-            },
-            {
-              "kind": "weekly_scoped", "group": "weekly", "percent": 20,
-              "scope": { "model": { "id": "claude/fable.5:promo", "display_name": "Fable renamed" } }
-            },
-            {
-              "kind": "weekly_scoped", "group": "weekly", "percent": 5,
-              "scope": { "model": { "id": "all-models", "display_name": "All models" } }
-            },
-            {
-              "kind": "weekly_all", "group": "weekly", "percent": 9,
-              "scope": null
-            }
-          ]
-        }"#;
-        let response: ClaudeOAuthUsageResponse = serde_json::from_str(json).unwrap();
-        let provider = claude_provider_from_usage(response);
-        let scoped: Vec<_> = provider
-            .usage_rows
-            .iter()
-            .filter(|row| row.id.starts_with("claude-weekly-scoped-"))
-            .collect();
-
-        assert_eq!(scoped.len(), 1);
-        assert_eq!(scoped[0].id, "claude-weekly-scoped-claude-fable-5-promo");
-        assert_eq!(scoped[0].title, "Fable only");
-        assert_eq!(scoped[0].percent_left, Some(86.0));
-    }
-
-    #[test]
-    fn builds_tray_usage_title_from_used_session_percent() {
-        let providers = vec![
-            ProviderUsage {
-                name: "Codex".to_string(),
-                account_email: None,
-                plan_text: None,
-                session_left_percent: Some(71.0),
-                weekly_left_percent: None,
-                reset_text: String::new(),
-                updated_at: None,
-                usage_rows: Vec::new(),
-                primary: None,
-                secondary: None,
-                tertiary: None,
-                credits_remaining: None,
-                code_review_remaining_percent: None,
-                token_usage: None,
-                daily_usage: Vec::new(),
-                stale: false,
-                error: None,
-            },
-            ProviderUsage {
-                name: "Claude".to_string(),
-                account_email: None,
-                plan_text: None,
-                session_left_percent: Some(42.0),
-                weekly_left_percent: None,
-                reset_text: String::new(),
-                updated_at: None,
-                usage_rows: Vec::new(),
-                primary: Some(RateWindowDetail {
-                    used_percent: Some(58.0),
-                    percent_left: Some(42.0),
-                    window_minutes: None,
-                    resets_at: None,
-                    reset_description: None,
-                }),
-                secondary: None,
-                tertiary: None,
-                credits_remaining: None,
-                code_review_remaining_percent: None,
-                token_usage: None,
-                daily_usage: Vec::new(),
-                stale: false,
-                error: None,
-            },
-        ];
-
+        let provider = claude(
+            r#"{
+              "seven_day_routines": null,
+              "seven_day_cowork": { "utilization": 14, "resets_at": "2100-01-08T00:00:00Z" }
+            }"#,
+        );
         assert_eq!(
-            tray_usage_title(&providers),
-            Some("Codex 29%  Claude 58%".to_string())
+            rows(&provider),
+            [("claude-routines", "Daily routines", 86.0)]
         );
     }
 
     #[test]
-    fn builds_tray_usage_bar_metrics_from_used_session_percent() {
-        let providers = vec![
-            ProviderUsage {
-                name: "Codex".to_string(),
-                account_email: None,
-                plan_text: None,
-                session_left_percent: Some(71.0),
-                weekly_left_percent: None,
-                reset_text: String::new(),
-                updated_at: None,
-                usage_rows: Vec::new(),
-                primary: None,
-                secondary: None,
-                tertiary: None,
-                credits_remaining: None,
-                code_review_remaining_percent: None,
-                token_usage: None,
-                daily_usage: Vec::new(),
-                stale: false,
-                error: None,
-            },
-            ProviderUsage {
-                name: "Claude".to_string(),
-                account_email: None,
-                plan_text: None,
-                session_left_percent: Some(42.0),
-                weekly_left_percent: None,
-                reset_text: String::new(),
-                updated_at: None,
-                usage_rows: Vec::new(),
-                primary: Some(RateWindowDetail {
-                    used_percent: Some(58.0),
-                    percent_left: Some(42.0),
-                    window_minutes: None,
-                    resets_at: None,
-                    reset_description: None,
-                }),
-                secondary: None,
-                tertiary: None,
-                credits_remaining: None,
-                code_review_remaining_percent: None,
-                token_usage: None,
-                daily_usage: Vec::new(),
-                stale: false,
-                error: None,
-            },
-        ];
+    fn filters_invalid_duplicate_and_all_models_scoped_limits() {
+        let provider = claude(
+            r#"{ "limits": [
+              {
+                "kind": "weekly_scoped", "group": "weekly", "percent": 14,
+                "scope": { "model": { "id": "claude/fable.5:promo", "display_name": "Fable" } }
+              },
+              {
+                "kind": "weekly_scoped", "group": "weekly", "percent": 20,
+                "scope": { "model": { "id": "claude/fable.5:promo", "display_name": "Renamed" } }
+              },
+              {
+                "kind": "weekly_scoped", "group": "weekly", "percent": 5,
+                "scope": { "model": { "id": "all-models", "display_name": "All models" } }
+              },
+              { "kind": "weekly_all", "group": "weekly", "percent": 9, "scope": null }
+            ] }"#,
+        );
+        assert_eq!(
+            rows(&provider),
+            [(
+                "claude-weekly-scoped-claude-fable-5-promo",
+                "Fable weekly",
+                86.0
+            )]
+        );
+    }
 
-        let metrics = tray_usage_metrics(&providers);
+    #[test]
+    fn counts_saved_codex_resets_that_can_still_be_used() {
+        let response = json!({ "available_count": 4, "credits": [
+            { "id": "a", "status": "available", "expires_at": "2100-01-20T00:00:00Z" },
+            { "id": "b", "status": "available", "expires_at": "2100-01-10T00:00:00Z" },
+            { "id": "c", "status": "available", "expires_at": null },
+            { "id": "d", "status": "available", "expires_at": "2099-01-01T00:00:00Z" },
+            { "id": "e", "status": "redeemed", "expires_at": "2100-01-02T00:00:00Z" },
+        ] });
+        let resets = codex_saved_resets(&response, now()).unwrap();
+        assert_eq!(resets.available, 3);
+        assert_eq!(
+            resets.next_expiry,
+            Some("2100-01-10T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(codex_saved_resets(&json!({ "credits": [] }), now()), None);
+        assert_eq!(codex_saved_resets(&json!({}), now()), None);
+    }
 
+    #[test]
+    fn counts_saved_claude_resets_that_can_still_be_used() {
+        let grant = |left: Value, paused: Value, starts: &str, ends: Value| {
+            json!({
+                "resets_left": left, "paused": paused, "starts_at": starts, "ends_at": ends,
+            })
+        };
+        let past = "2099-01-01T00:00:00Z";
+        let block = |eligible: bool| {
+            json!({ "eligible": eligible, "grants": [
+                grant(json!(2), json!(false), past, json!("2100-02-01T00:00:00Z")),
+                grant(json!(1), json!(false), past, Value::Null),
+                // Paused, not started, used, unknown pause state, broken date.
+                grant(json!(1), json!(true), past, Value::Null),
+                grant(json!(1), json!(false), "2100-01-05T00:00:00Z", Value::Null),
+                grant(json!(0), json!(false), past, Value::Null),
+                grant(json!(1), Value::Null, past, Value::Null),
+                grant(json!(1), json!(false), past, json!("soon")),
+            ] })
+        };
+        let resets = claude_saved_resets(&block(true), now()).unwrap();
+        assert_eq!(resets.available, 3);
+        assert_eq!(
+            resets.next_expiry,
+            Some("2100-02-01T00:00:00Z".parse().unwrap())
+        );
+        assert_eq!(claude_saved_resets(&block(false), now()), None);
+
+        let too_many = json!({ "eligible": true, "grants": [
+            { "resets_left": 51, "paused": false },
+        ] });
+        assert_eq!(claude_saved_resets(&too_many, now()), None);
+    }
+
+    fn tray_providers() -> Vec<ProviderUsage> {
+        let resets_at = Some(now() + chrono::Duration::hours(2));
+        let row = |id: &str, title: &str, used| {
+            UsageRow::new(id, title, used, Some(300.0), resets_at, now())
+        };
+        vec![
+            ProviderUsage::read("Codex", vec![row("weekly", "Weekly", 29.0)], now()),
+            ProviderUsage {
+                stale: true,
+                ..ProviderUsage::read(
+                    "Claude",
+                    vec![
+                        row("session", "Session", 58.0),
+                        row("weekly", "Weekly", 3.0),
+                    ],
+                    now(),
+                )
+            },
+            unavailable_provider("Other", "not signed in".to_string()),
+        ]
+    }
+
+    #[test]
+    fn describes_the_headline_windows_in_the_tray() {
+        let providers = tray_providers();
+        assert_eq!(
+            tray_usage_title(&providers, QuotaDisplay::Used).as_deref(),
+            Some("Codex 29%  Claude 58%")
+        );
+        assert_eq!(
+            tray_usage_title(&providers, QuotaDisplay::Left).as_deref(),
+            Some("Codex 71%  Claude 42%")
+        );
+        assert_eq!(tray_usage_title(&providers[2..], QuotaDisplay::Left), None);
+
+        let lines = providers
+            .iter()
+            .map(|provider| tray_usage_line(provider, QuotaDisplay::Left, now()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "Codex: weekly 71% left, resets in 2h",
+                "Claude: session 42% left, resets in 2h (old)",
+                "Other: no data",
+            ]
+        );
+    }
+
+    #[test]
+    fn draws_a_tray_bar_per_provider() {
+        let metrics = tray_usage_metrics(&tray_providers(), QuotaDisplay::Used);
         assert_eq!(metrics.len(), 2);
-        assert_eq!(metrics[0].used_percent, 29.0);
-        assert_eq!(metrics[1].used_percent, 58.0);
+        assert_eq!(metrics[0].percent, 29.0);
+        assert_eq!(metrics[1].percent, 58.0);
+
+        let icon = render_tray_usage_bar_icon(&metrics);
+        let pixel = |x: u32, y: u32| {
+            let start = ((y * icon.width() + x) * 4) as usize;
+            icon.rgba()[start..start + 4].to_vec()
+        };
+        // The middle of the first bar, its rounded corner, and its empty part.
+        assert_eq!(pixel(12, 14), [27, 163, 194, 255]);
+        assert_eq!(pixel(6, 9)[3], 0);
+        assert_eq!(pixel(80, 14), [128, 128, 128, 110]);
     }
 
     #[test]
@@ -5510,98 +4445,38 @@ mod tests {
     }
 
     #[test]
-    fn codex_parser_handles_cache_aliases_stale_totals_and_bare_usage() {
-        let mut state = CodexLineParserState::default();
-        let turn = json!({
-            "type": "turn_context",
-            "timestamp": "2026-08-21T12:00:00Z",
-            "payload": { "model": "openai/gpt-5.6" }
-        })
-        .to_string();
-        assert!(parse_codex_session_line(&turn, &mut state).is_none());
-
-        let event = |timestamp: &str, input: i64, output: i64, cache_read: i64| {
-            json!({
-                "type": "event_msg",
-                "timestamp": timestamp,
-                "payload": {
-                    "type": "token_count",
-                    "info": {
-                        "total_token_usage": {
-                            "input_tokens": input,
-                            "cached_input_tokens": 0,
-                            "cache_read_input_tokens": cache_read,
-                            "output_tokens": output
-                        },
-                        "last_token_usage": {
-                            "input_tokens": 5,
-                            "cached_input_tokens": 0,
-                            "cache_read_input_tokens": cache_read,
-                            "output_tokens": 1
-                        }
-                    }
-                }
-            })
-            .to_string()
-        };
-        let first = parse_codex_session_line(&event("2026-08-21T12:00:01Z", 10, 3, 2), &mut state)
-            .expect("first delta");
-        assert_eq!(first.model, "gpt-5.6-sol");
-        assert_eq!(first.tokens, 6);
-        assert!(
-            parse_codex_session_line(&event("2026-08-21T12:00:02Z", 8, 2, 1), &mut state).is_none()
-        );
-        let resumed =
-            parse_codex_session_line(&event("2026-08-21T12:00:03Z", 15, 5, 2), &mut state)
-                .expect("resumed delta");
-        assert_eq!(resumed.tokens, 6);
-
-        let bare = json!({
-            "result": { "usage": { "prompt_tokens": 120, "completion_tokens": 30, "cached_tokens": 20 } },
-            "model": "openai/gpt-5.6-terra"
-        })
-        .to_string();
-        let bare = parse_codex_session_line(&bare, &mut state).expect("timestamp fallback");
-        assert_eq!(bare.tokens, 150);
-        assert_eq!(bare.model, "gpt-5.6-terra");
-    }
-
-    #[test]
     fn maps_codex_monthly_credit_and_spark_windows() {
-        let response: CodexUsageApiResponse = serde_json::from_str(r#"{
-          "plan_type": "business",
-          "spend_control": { "individual_limit": { "limit": "100", "used": 27 } },
-          "additional_rate_limits": [{
-            "limit_name": "GPT-5.3-Codex-Spark",
-            "metered_feature": "gpt_5_3_codex_spark",
-            "rate_limit": {
-              "primary_window": { "used_percent": "10", "reset_at": 4102444800, "limit_window_seconds": 18000 },
-              "secondary_window": { "used_percent": 20, "reset_at": 4103049600, "limit_window_seconds": 604800 }
-            }
-          }]
-        }"#)
-        .unwrap();
-        let provider = codex_provider_from_usage_with_local_usage(response, None);
+        let provider = codex(
+            r#"{
+              "plan_type": "business",
+              "spend_control": { "individual_limit": { "limit": "100", "used": 27 } },
+              "additional_rate_limits": [{
+                "limit_name": "GPT-5.3-Codex-Spark",
+                "metered_feature": "gpt_5_3_codex_spark",
+                "rate_limit": {
+                  "primary_window": {
+                    "used_percent": "10", "reset_at": 4102444800, "limit_window_seconds": 18000
+                  },
+                  "secondary_window": {
+                    "used_percent": 20, "reset_at": 4103049600, "limit_window_seconds": 604800
+                  }
+                }
+              }]
+            }"#,
+        );
         assert_eq!(provider.plan_text.as_deref(), Some("Business"));
         assert_eq!(
-            provider
-                .tertiary
-                .as_ref()
-                .and_then(|window| window.percent_left),
-            Some(73.0)
+            rows(&provider),
+            [
+                ("monthly-credit", "Monthly credits", 73.0),
+                ("codex-spark", "Spark session", 90.0),
+                ("codex-spark-weekly", "Spark weekly", 80.0),
+            ]
         );
-        assert!(provider
-            .usage_rows
-            .iter()
-            .any(|row| row.id == "monthly-credit"));
-        assert!(provider
-            .usage_rows
-            .iter()
-            .any(|row| row.id == "codex-spark"));
-        assert!(provider
-            .usage_rows
-            .iter()
-            .any(|row| row.id == "codex-spark-weekly"));
+        assert_eq!(
+            provider.usage_rows[0].detail.as_deref(),
+            Some("$27.00 of $100.00")
+        );
     }
 
     #[test]
@@ -5624,7 +4499,7 @@ mod tests {
                 payload["additional_rate_limits"] = limits;
             }
             let response: CodexUsageApiResponse = serde_json::from_value(payload).unwrap();
-            let provider = codex_provider_from_usage_with_local_usage(response, None);
+            let provider = codex_provider_from_usage(response, now());
 
             assert_eq!(provider.usage_rows.len(), 1);
             assert_eq!(provider.usage_rows[0].id, "weekly");
@@ -5636,279 +4511,82 @@ mod tests {
     }
 
     #[test]
-    fn prices_gpt_56_history_and_sonnet_46_without_long_context_multiplier() {
-        assert_eq!(normalize_codex_model("gpt-5.6"), "gpt-5.6-sol");
-        let before = NaiveDate::from_ymd_opt(2026, 7, 29).unwrap();
-        let after = NaiveDate::from_ymd_opt(2026, 7, 30).unwrap();
-        let historical =
-            codex_cost_usd_at_date("gpt-5.6-terra", 1_000_000, 0, 0, Some(before)).unwrap();
-        let current =
-            codex_cost_usd_at_date("gpt-5.6-terra", 1_000_000, 0, 0, Some(after)).unwrap();
-        assert!(historical > current);
+    fn reads_settings_and_snapshots_of_older_versions() {
+        let settings: WidgetSettings = serde_json::from_value(json!({
+            "displayMode": "full",
+            "background": "light",
+            "keychainAccess": "allow",
+            "toolbarDisplay": "bars",
+            "scale": 0.8,
+            "windowPosition": { "x": 1, "y": 2 },
+        }))
+        .unwrap();
+        assert_eq!(settings.background, WidgetBackground::Light);
+        assert_eq!(settings.quota_display, QuotaDisplay::Left);
+        assert!(!settings.alerts);
 
-        let sonnet = claude_model_pricing_exact("claude-sonnet-4-6").unwrap();
-        assert_eq!(sonnet.threshold_tokens, None);
-    }
-
-    // tokens are [input, cache_read, cache_creation, output].
-    fn claude_assistant_line(
-        timestamp: &str,
-        model: &str,
-        ids: (&str, &str),
-        tokens: [i64; 4],
-    ) -> String {
-        let (message_id, request_id) = ids;
-        json!({
-            "type": "assistant",
-            "timestamp": timestamp,
-            "requestId": request_id,
-            "message": {
-                "id": message_id,
-                "model": model,
-                "role": "assistant",
-                "usage": {
-                    "input_tokens": tokens[0],
-                    "cache_read_input_tokens": tokens[1],
-                    "cache_creation_input_tokens": tokens[2],
-                    "output_tokens": tokens[3],
-                },
-            },
-        })
-        .to_string()
+        let snapshot: UsageSnapshotFile = serde_json::from_value(json!({
+            "updatedAt": "2026-07-22T10:00:00Z",
+            "providers": [{
+                "name": "Codex",
+                "resetText": "in 2h",
+                "usageRows": [
+                    { "id": "weekly", "title": "Weekly", "percentLeft": 50, "resetText": "in 2d" },
+                ],
+                "primary": null,
+                "tokenUsage": { "sessionTokens": 5 },
+                "dailyUsage": [{ "dayKey": "2026-07-22", "totalTokens": 5 }],
+            }],
+        }))
+        .unwrap();
+        assert_eq!(rows(&snapshot.providers[0]), [("weekly", "Weekly", 50.0)]);
+        assert_eq!(snapshot.providers[0].history, None);
     }
 
     #[test]
-    fn parses_claude_session_usage_line_with_cost_and_dedup_key() {
-        let since = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        let until = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
-        let line = claude_assistant_line(
-            "2026-06-16T10:28:10.882Z",
-            "claude-haiku-4-5",
-            ("msg_1", "req_1"),
-            [1_000_000, 2_000_000, 500_000, 10_000],
+    fn reads_only_plain_cli_versions() {
+        let version = |output| parse_cli_version(output);
+        assert_eq!(
+            version("2.1.353 (Claude Code)\n").as_deref(),
+            Some("2.1.353")
         );
-
-        let entry = parse_claude_usage_line(&line, since, until).expect("entry");
-        assert_eq!(entry.model, "claude-haiku-4-5");
-        assert_eq!(entry.tokens, 3_510_000);
-        // input 1e-6 + cache_read 1e-7 + cache_creation 1.25e-6 + output 5e-6.
-        let cost = entry.cost.expect("priced");
-        let expected =
-            1_000_000.0 * 1e-6 + 2_000_000.0 * 1e-7 + 500_000.0 * 1.25e-6 + 10_000.0 * 5e-6;
-        assert!((cost - expected).abs() < 1e-9, "cost {cost} != {expected}");
-        assert_eq!(entry.dedup_key.as_deref(), Some("msg_1:req_1"));
+        // This ends up in a request header.
+        for output in ["", "error: 2.1.3", "2.1", "2.1.x", "2..1", "2.1.0-beta"] {
+            assert_eq!(version(output), None, "{output}");
+        }
     }
 
     #[test]
-    fn skips_claude_lines_outside_window_and_without_usage() {
-        let since = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        let until = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
-
-        let old = claude_assistant_line(
-            "2026-05-01T10:00:00.000Z",
-            "claude-haiku-4-5",
-            ("msg_old", "req_old"),
-            [10, 0, 0, 10],
-        );
-        assert!(parse_claude_usage_line(&old, since, until).is_none());
-
-        // User turns (no assistant usage) are ignored.
-        let user = json!({
-            "type": "user",
-            "timestamp": "2026-06-10T10:00:00.000Z",
-            "message": { "role": "user", "content": "hi" },
-        })
-        .to_string();
-        assert!(parse_claude_usage_line(&user, since, until).is_none());
-    }
-
-    #[test]
-    fn counts_unpriced_claude_model_tokens_without_cost() {
-        let since = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        let until = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
-        // A model with no pricing entry still contributes tokens, just no cost.
-        let line = claude_assistant_line(
-            "2026-06-16T10:00:00.000Z",
-            "claude-some-future-model",
-            ("msg_x", "req_x"),
-            [5, 0, 0, 5],
-        );
-        let entry = parse_claude_usage_line(&line, since, until).expect("entry");
-        assert_eq!(entry.tokens, 10);
-        assert!(entry.cost.is_none());
-    }
-
-    #[test]
-    fn opus_48_and_fable_5_are_priced() {
-        assert!(claude_model_pricing_exact("claude-opus-4-8").is_some());
-        let fable = claude_model_pricing_exact("claude-fable-5").expect("fable priced");
-        assert_eq!(fable.input_rate, 1e-5);
-        assert_eq!(fable.output_rate, 5e-5);
-    }
-
-    // Replicates the production accumulation: keyed lines keep the largest
-    // (final) total per id; keyless lines are counted as-is.
-    fn aggregate_claude_lines(lines: &[String], since: NaiveDate, until: NaiveDate) -> i64 {
-        let mut days: BTreeMap<String, LocalDayUsage> = BTreeMap::new();
-        let mut models: HashMap<String, LocalModelUsage> = HashMap::new();
-        let mut best: HashMap<String, ClaudeUsageEntry> = HashMap::new();
-        for line in lines {
-            let Some(entry) = parse_claude_usage_line(line, since, until) else {
-                continue;
-            };
-            match entry.dedup_key.clone() {
-                Some(key) => {
-                    let replace = match best.get(&key) {
-                        Some(existing) => entry.tokens > existing.tokens,
-                        None => true,
-                    };
-                    if replace {
-                        best.insert(key, entry);
-                    }
-                }
-                None => record_daily_usage(
-                    &mut days,
-                    &mut models,
-                    &entry.day_key,
-                    &entry.model,
-                    entry.tokens,
-                    entry.cost,
-                ),
+    fn opens_only_known_https_pages() {
+        for provider in [LoginProvider::Codex, LoginProvider::Claude] {
+            for page in [ProviderPage::Usage, ProviderPage::Status] {
+                assert!(provider.page_url(page).starts_with("https://"));
             }
         }
-        for entry in best.into_values() {
-            record_daily_usage(
-                &mut days,
-                &mut models,
-                &entry.day_key,
-                &entry.model,
-                entry.tokens,
-                entry.cost,
-            );
-        }
-        days.values().map(|usage| usage.total_tokens).sum()
     }
 
+    /// Asks both providers for the limits of the accounts signed in here. It
+    /// respects the Keychain setting and stores nothing:
+    /// `cargo test -- --ignored --nocapture reads_the_limits_of_this_account`
     #[test]
-    fn keeps_final_usage_not_streaming_placeholder_per_claude_id() {
-        let since = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        let until = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
-
-        // Claude Code logs the same (message id, request id) several times while
-        // streaming: a placeholder line (output_tokens=5) then the final line
-        // (output_tokens=300). Only the final total should be kept — keeping the
-        // first-seen placeholder would undercount output (the priciest tokens).
-        let lines = [
-            claude_assistant_line(
-                "2026-06-16T10:00:00.000Z",
-                "claude-haiku-4-5",
-                ("msg_a", "req_a"),
-                [2000, 0, 0, 5],
-            ),
-            claude_assistant_line(
-                "2026-06-16T10:00:00.000Z",
-                "claude-haiku-4-5",
-                ("msg_a", "req_a"),
-                [2000, 0, 0, 300],
-            ),
-            claude_assistant_line(
-                "2026-06-16T11:00:00.000Z",
-                "claude-haiku-4-5",
-                ("msg_b", "req_b"),
-                [1000, 0, 0, 40],
-            ),
-        ];
-
-        // msg_a -> 2000 + 300 = 2300 (final), msg_b -> 1040.
-        assert_eq!(aggregate_claude_lines(&lines, since, until), 3340);
-    }
-
-    #[test]
-    fn scans_claude_session_files_and_dedupes_across_files() {
-        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-        let since = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        let until = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
-        let dir = env::temp_dir().join(format!(
-            "lilimit-claude-scan-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-
-        let file_a = dir.join("session-a.jsonl");
-        let file_b = dir.join("session-b.jsonl");
-        // file_a: msg_a streams as a placeholder (out=5) then a final line
-        // (out=160) within the same file, plus a distinct msg_b.
-        fs::write(
-            &file_a,
-            format!(
-                "{}\n{}\n{}\n",
-                claude_assistant_line(
-                    "2026-06-16T10:00:00.000Z",
-                    "claude-haiku-4-5",
-                    ("msg_a", "req_a"),
-                    [0, 0, 0, 5],
+    #[ignore = "needs the network and signed-in accounts"]
+    fn reads_the_limits_of_this_account() {
+        let keychain_access = read_widget_settings().unwrap_or_default().keychain_access;
+        let client = http_client().unwrap();
+        let readings = tauri::async_runtime::block_on(async {
+            [
+                fetch_codex_provider(&client).await,
+                fetch_claude_provider(&client, keychain_access).await,
+            ]
+        });
+        for reading in readings {
+            match reading {
+                Ok(provider) => println!(
+                    "{} {:?} {:#?} {:?}",
+                    provider.name, provider.plan_text, provider.usage_rows, provider.saved_resets
                 ),
-                claude_assistant_line(
-                    "2026-06-16T10:00:00.000Z",
-                    "claude-haiku-4-5",
-                    ("msg_a", "req_a"),
-                    [0, 0, 0, 160],
-                ),
-                claude_assistant_line(
-                    "2026-06-16T10:05:00.000Z",
-                    "claude-haiku-4-5",
-                    ("msg_b", "req_b"),
-                    [0, 0, 0, 50],
-                ),
-            ),
-        )
-        .unwrap();
-        // file_b: a forked session re-logs msg_a's final line plus a new msg_c.
-        fs::write(
-            &file_b,
-            format!(
-                "{}\n{}\n",
-                claude_assistant_line(
-                    "2026-06-16T10:00:00.000Z",
-                    "claude-haiku-4-5",
-                    ("msg_a", "req_a"),
-                    [0, 0, 0, 160],
-                ),
-                claude_assistant_line(
-                    "2026-06-16T11:00:00.000Z",
-                    "claude-haiku-4-5",
-                    ("msg_c", "req_c"),
-                    [0, 0, 0, 25],
-                ),
-            ),
-        )
-        .unwrap();
-
-        let mut days: BTreeMap<String, LocalDayUsage> = BTreeMap::new();
-        let mut models: HashMap<String, LocalModelUsage> = HashMap::new();
-        let mut best: HashMap<String, ClaudeUsageEntry> = HashMap::new();
-        let entries_a = scan_claude_session_file(&file_a);
-        let entries_b = scan_claude_session_file(&file_b);
-        merge_claude_usage_entries(&entries_a, since, until, &mut days, &mut models, &mut best);
-        merge_claude_usage_entries(&entries_b, since, until, &mut days, &mut models, &mut best);
-        for entry in best.into_values() {
-            record_daily_usage(
-                &mut days,
-                &mut models,
-                &entry.day_key,
-                &entry.model,
-                entry.tokens,
-                entry.cost,
-            );
+                Err(error) => println!("{error}"),
+            }
         }
-
-        let total: i64 = days.values().map(|usage| usage.total_tokens).sum();
-        // msg_a final 160 (placeholder 5 dropped, cross-file dup ignored) + 50 + 25.
-        assert_eq!(total, 235);
-
-        fs::remove_dir_all(&dir).ok();
     }
 }
