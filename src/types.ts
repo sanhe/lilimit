@@ -17,6 +17,7 @@ export type WidgetSettings = {
   hideEmail: boolean;
   copilot: boolean;
   antigravity: boolean;
+  checkUpdates: boolean;
   alerts: boolean;
   quotaDisplay: "left" | "used";
   resetDisplay: "countdown" | "clock";
@@ -90,6 +91,18 @@ export type ProviderLoginResponse = {
   authStatuses: ProviderAuthStatus[];
   snapshot: UsageSnapshot | null;
   refreshError: string | null;
+};
+
+export type UpdateStatus = {
+  /** False in builds without the public key that updates are checked against. */
+  isSupported: boolean;
+  /** Otherwise the release page is opened. */
+  canInstall: boolean;
+  phase: "idle" | "checking" | "installing";
+  /** The newer version, once one was found. */
+  version: string | null;
+  isChecked: boolean;
+  error: string | null;
 };
 
 export type AlertPermission = "granted" | "denied" | "unavailable";

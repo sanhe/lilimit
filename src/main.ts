@@ -14,6 +14,7 @@ import type {
   ProviderLoginResponse,
   ScaleBounds,
   Tab,
+  UpdateStatus,
   UsageSnapshot,
   WidgetSettings,
 } from "./types.ts";
@@ -42,6 +43,7 @@ let settings: WidgetSettings = {
   hideEmail: false,
   copilot: false,
   antigravity: false,
+  checkUpdates: true,
   alerts: false,
   quotaDisplay: "left",
   resetDisplay: "countdown",
@@ -61,6 +63,7 @@ let accountNote: string | null = null;
 let alertNote: string | null = null;
 let problem: string | null = null;
 let version = "";
+let update: UpdateStatus | null = null;
 let tab: Tab = "overview";
 let period: PeriodName = "week";
 let isRefreshing = false;
@@ -124,6 +127,7 @@ function widgetState() {
   return {
     settings,
     snapshot,
+    update,
     tab,
     period,
     now: Date.now(),
@@ -140,6 +144,7 @@ function settingsState(): SettingsState {
     minScale: bounds.minScale,
     maxScale: bounds.maxScale,
     version,
+    update,
     isMac,
     accounts,
     signingIn,
@@ -390,6 +395,15 @@ function act(action: string, key: string | undefined, value: string): void {
       void call("open_provider_page", { provider: provider?.toLowerCase(), page });
       break;
     }
+    case "check-update":
+      void call("check_for_update");
+      break;
+    case "install-update":
+      void call("install_update");
+      break;
+    case "open-releases":
+      void call("open_release_page");
+      break;
     case "set":
       void saveSettings({ [key ?? ""]: value });
       break;
@@ -406,7 +420,8 @@ function act(action: string, key: string | undefined, value: string): void {
         value === "hideEmail" ||
         value === "hideClaudeRoutines" ||
         value === "copilot" ||
-        value === "antigravity"
+        value === "antigravity" ||
+        value === "checkUpdates"
       ) {
         void saveSettings({ [value]: !settings[value] });
       }
@@ -492,7 +507,12 @@ async function start(): Promise<void> {
     // More services make the mini view taller.
     void loadBounds();
   });
+  await listen<UpdateStatus>("update-changed", (event) => {
+    update = event.payload;
+    render();
+  });
   settings = await invoke<WidgetSettings>("get_widget_settings");
+  update = await invoke<UpdateStatus>("get_update_status");
   await loadBounds();
   render();
 

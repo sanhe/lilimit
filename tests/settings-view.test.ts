@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { renderSettings, type SettingsState } from "../src/settings-view.ts";
+import type { UpdateStatus } from "../src/types.ts";
 import { SETTINGS } from "./fixtures.ts";
 
 function markup(values: Partial<SettingsState> = {}): string {
@@ -10,6 +11,7 @@ function markup(values: Partial<SettingsState> = {}): string {
     minScale: 0.75,
     maxScale: 2,
     version: "1.2.3",
+    update: null,
     isMac: true,
     accounts: null,
     signingIn: null,
@@ -59,4 +61,39 @@ test("disables sign-in without the command-line tool and zoom at its limits", ()
     markup({ settings: { ...SETTINGS, scale: 2 } }),
     /data-value="1" aria-label="Larger" disabled/,
   );
+});
+
+test("the services and the tabs they add can be switched", () => {
+  assert.match(markup(), /data-value="copilot" aria-checked="false"/);
+  assert.match(markup(), /<kbd>1 2 3<\/kbd>/);
+  const settings = { ...SETTINGS, copilot: true, antigravity: true };
+  assert.match(markup({ settings }), /data-value="antigravity" aria-checked="true"/);
+  assert.match(markup({ settings }), /<kbd>1 2 3 4 5<\/kbd>/);
+});
+
+test("offers updates only in builds that can check them", () => {
+  const update = (values: Partial<UpdateStatus>): string =>
+    markup({
+      update: {
+        isSupported: true,
+        canInstall: true,
+        phase: "idle",
+        version: null,
+        isChecked: false,
+        error: null,
+        ...values,
+      },
+    });
+  assert.doesNotMatch(update({ isSupported: false }), /checkUpdates|check-update/);
+  assert.match(update({}), /data-value="checkUpdates" aria-checked="true"/);
+  assert.match(update({}), /data-action="check-update">Check now/);
+  assert.match(update({ isChecked: true }), /Up to date/);
+  assert.match(update({ phase: "checking" }), /data-action="check-update" disabled/);
+  assert.match(update({ version: "1.3.0" }), /1\.3\.0 is available/);
+  assert.match(update({ version: "1.3.0" }), /data-action="install-update">Install and restart/);
+  assert.match(update({ version: "1.3.0", canInstall: false }), /data-action="open-releases"/);
+  // What could not be installed can still be downloaded.
+  const failed = update({ version: "1.3.0", error: "The update could not be installed." });
+  assert.match(failed, /could not be installed/);
+  assert.match(failed, /data-action="open-releases"/);
 });

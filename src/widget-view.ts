@@ -16,6 +16,7 @@ import type {
   ProviderName,
   ProviderUsage,
   Tab,
+  UpdateStatus,
   UsageRow,
   UsageSnapshot,
   WidgetSettings,
@@ -42,6 +43,7 @@ import {
 export type WidgetState = {
   settings: WidgetSettings;
   snapshot: UsageSnapshot | null;
+  update: UpdateStatus | null;
   tab: Tab;
   period: PeriodName;
   now: number;
@@ -252,9 +254,19 @@ function renderFull(state: WidgetState): Html {
     </div>
     <div class="scroll" role="tabpanel" data-scroll="${state.tab}">
       ${state.problem !== null && html`<p class="notice" role="alert">${state.problem}</p>`}
+      ${state.update !== null && state.update.version !== null && renderUpdate(state.update)}
       ${selected ? renderProvider(selected, state) : renderOverview(providers, state)}
     </div>
   </main>`;
+}
+
+function renderUpdate({ version, phase, error, canInstall }: UpdateStatus): Html {
+  const byHand = error !== null || !canInstall;
+  const isInstalling = phase === "installing";
+  return html`<div class="notice" role="status">
+    <p>${error ?? `lilimit ${version} is available.`}</p>
+    <button type="button" class="button" data-action="${byHand ? "open-releases" : "install-update"}"${isInstalling && html` disabled`}>${isInstalling ? "Installing" : byHand ? "Download it" : "Install and restart"}</button>
+  </div>`;
 }
 
 function renderTab(tab: Tab, provider: ProviderUsage | null, state: WidgetState): Html {

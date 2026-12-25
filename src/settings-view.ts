@@ -1,6 +1,6 @@
 import { html, type Html } from "./html.ts";
 import * as icons from "./icons.ts";
-import type { AccountName, ProviderAuthStatus, WidgetSettings } from "./types.ts";
+import type { AccountName, ProviderAuthStatus, UpdateStatus, WidgetSettings } from "./types.ts";
 import { ACCOUNTS } from "./usage.ts";
 
 export type SettingsState = {
@@ -8,6 +8,7 @@ export type SettingsState = {
   minScale: number;
   maxScale: number;
   version: string;
+  update: UpdateStatus | null;
   isMac: boolean;
   /** `null` until the command-line tools have answered. */
   accounts: ProviderAuthStatus[] | null;
@@ -36,7 +37,7 @@ function choiceRow<Key extends keyof WidgetSettings>(
 }
 
 function switchRow(
-  key: "alerts" | "hideEmail" | "hideClaudeRoutines" | "keychainAccess" | "copilot" | "antigravity",
+  key: "alerts" | "hideEmail" | "hideClaudeRoutines" | "keychainAccess" | "copilot" | "antigravity" | "checkUpdates",
   label: string,
   isOn: boolean,
   note?: string | null,
@@ -73,6 +74,36 @@ function scaleRow(state: SettingsState): Html {
       <output>${percent}</output>
       <button type="button" data-action="scale" data-value="1" aria-label="Larger"${scale >= state.maxScale && html` disabled`}>+</button>
     </span>
+  </div>`;
+}
+
+function updateNote({ phase, version, isChecked, error }: UpdateStatus): string {
+  if (phase !== "idle") {
+    return phase === "checking" ? "Looking for a newer version" : `Installing ${version ?? "the update"}`;
+  }
+  if (error !== null) {
+    return error;
+  }
+  return version !== null ? `${version} is available` : isChecked ? "Up to date" : "";
+}
+
+function versionRow(state: SettingsState): Html {
+  const { update, version } = state;
+  if (update === null || !update.isSupported) {
+    return html`<p class="quiet">Version ${version}</p>`;
+  }
+  const note = updateNote(update);
+  // What lilimit cannot install itself can still be downloaded.
+  const [action, label] =
+    update.version === null
+      ? ["check-update", "Check now"]
+      : update.error === null && update.canInstall
+        ? ["install-update", "Install and restart"]
+        : ["open-releases", "Download it"];
+  return html`${switchRow("checkUpdates", "Look for updates", state.settings.checkUpdates, "Once a day, on GitHub. You decide when to install.")}
+  <div class="setting">
+    <span>Version ${version}${note !== "" && html`<small role="status">${note}</small>`}</span>
+    <button type="button" class="button" data-action="${action}"${update.phase !== "idle" && html` disabled`}>${label}</button>
   </div>`;
 }
 
@@ -159,7 +190,9 @@ export function renderSettings(state: SettingsState): Html {
         <p class="split"><span>Show or hide the widget</span><kbd>${isMac ? "⇧⌘L" : "Ctrl+Shift+L"}</kbd></p>
         <p class="split"><span>Switch views in the full widget</span><kbd>${tabKeys}</kbd></p>
         <p class="split"><span>Refresh, settings</span><kbd>${modifier}R ${modifier},</kbd></p>
-        <p>Version ${state.version}</p>
+      </section>
+      <section class="block">
+        ${versionRow(state)}
       </section>
     </div>
   </main>`;

@@ -152,3 +152,18 @@ test("a service that needs setting up says how, without a sign-in button", () =>
   assert.match(markup, /gh auth login/);
   assert.doesNotMatch(markup, /data-action="sign-in"/);
 });
+
+test("the full view offers an update that was found", () => {
+  const update = {
+    isSupported: true,
+    canInstall: true,
+    phase: "idle",
+    isChecked: true,
+    error: null,
+  } as const;
+  assert.doesNotMatch(text({ update: { ...update, version: null } }), /available/);
+  const offer = text({ update: { ...update, version: "1.3.0" } });
+  assert.match(offer, /lilimit 1\.3\.0 is available\. Install and restart/);
+  const packaged = { ...update, version: "1.3.0", canInstall: false };
+  assert.match(text({ update: packaged }), /available\. Download it/);
+});

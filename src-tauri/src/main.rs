@@ -4,6 +4,7 @@ mod notify;
 mod pricing;
 mod quota;
 mod services;
+mod updates;
 
 use std::{
     collections::HashSet,
@@ -38,12 +39,14 @@ use history::{HistoryRoots, HistoryStore, ProviderHistory};
 use notify::AlertPermission;
 use quota::{countdown, headline, SavedResets, UsageRow};
 use services::{Service, ServiceError};
+use updates::UpdateStatus;
 
 const TOGGLE_WIDGET_ID: &str = "toggle_widget";
 const SHOW_WIDGET_ID: &str = "show_widget";
 const REFRESH_ID: &str = "refresh";
 const SETTINGS_ID: &str = "settings";
 const QUIT_ID: &str = "quit";
+const UPDATE_ID: &str = "update";
 const TRAY_ID: &str = "lilimit";
 const TOGGLE_SHORTCUT: &str = "CommandOrControl+Shift+L";
 const SETTINGS_FILE: &str = "settings.json";
@@ -188,6 +191,10 @@ enum ResetDisplay {
     Clock,
 }
 
+fn default_check_updates() -> bool {
+    true
+}
+
 fn default_scale() -> f64 {
     DEFAULT_SCALE
 }
@@ -221,6 +228,9 @@ struct WidgetSettings {
     antigravity: bool,
     #[serde(default)]
     alerts: bool,
+    /// Whether to look for newer versions of lilimit.
+    #[serde(default = "default_check_updates")]
+    check_updates: bool,
     #[serde(default)]
     quota_display: QuotaDisplay,
     #[serde(default)]
@@ -248,6 +258,7 @@ impl Default for WidgetSettings {
             copilot: false,
             antigravity: false,
             alerts: false,
+            check_updates: default_check_updates(),
             quota_display: QuotaDisplay::Left,
             reset_display: ResetDisplay::Countdown,
             toolbar_display: ToolbarDisplay::Bars,
@@ -1033,6 +1044,11 @@ fn queue_window_position_persist(pending: &Arc<PendingWindowPosition>, x: i32, y
     });
 }
 
+/// To be called before lilimit ends.
+fn save_pending_window_position(app: &AppHandle) {
+    flush_pending_window_position(app.state::<Arc<PendingWindowPosition>>().inner());
+}
+
 fn flush_pending_window_position(pending: &PendingWindowPosition) {
     let position = pending
         .position
@@ -1294,13 +1310,37 @@ fn get_usage_snapshot() -> UsageSnapshotResponse {
 /// Opens one of a fixed set of provider pages in the default browser.
 #[tauri::command]
 fn open_provider_page(provider: PageOwner, page: ProviderPage) -> Result<(), String> {
+    open_in_browser(provider.page_url(page))
+}
+
+#[tauri::command]
+fn open_release_page() -> Result<(), String> {
+    open_in_browser(updates::RELEASES_URL)
+}
+
+#[tauri::command]
+fn get_update_status(app: AppHandle) -> UpdateStatus {
+    updates::status(&app)
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> UpdateStatus {
+    updates::check(&app).await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> UpdateStatus {
+    updates::install(&app).await
+}
+
+fn open_in_browser(url: &'static str) -> Result<(), String> {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else {
         "xdg-open"
     };
     let mut child = Command::new(opener)
-        .arg(provider.page_url(page))
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3870,24 +3910,26 @@ fn main_window_is_visible<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// Rebuilds the tray menu when its text changed. `usage` is `None` when only
 /// the visibility of the widget may have changed.
 fn refresh_tray_menu(app: &AppHandle, usage: Option<Vec<String>>) {
-    static SHOWN: Mutex<Option<(Vec<String>, bool)>> = Mutex::new(None);
+    type Shown = (Vec<String>, bool, Option<String>);
+    static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
     let is_visible = main_window_is_visible(app);
+    let update = updates::available_version();
     let usage = {
         let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
         let usage = usage
-            .or_else(|| shown.as_ref().map(|(usage, _)| usage.clone()))
+            .or_else(|| shown.as_ref().map(|(usage, ..)| usage.clone()))
             .unwrap_or_default();
-        let next = Some((usage.clone(), is_visible));
+        let next = Some((usage.clone(), is_visible, update.clone()));
         if *shown == next {
             return;
         }
         *shown = next;
         usage
     };
-    if let Ok(menu) = build_tray_menu(app, &usage, is_visible) {
+    if let Ok(menu) = build_tray_menu(app, &usage, is_visible, update.as_deref()) {
         let _ = tray.set_menu(Some(menu));
     }
 }
@@ -3896,6 +3938,7 @@ fn build_tray_menu<R: Runtime>(
     app: &AppHandle<R>,
     usage: &[String],
     is_visible: bool,
+    update: Option<&str>,
 ) -> tauri::Result<Menu<R>> {
     let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
     let menu = Menu::new(app)?;
@@ -3916,6 +3959,14 @@ fn build_tray_menu<R: Runtime>(
     menu.append(&item(REFRESH_ID, "Refresh now")?)?;
     menu.append(&item(SETTINGS_ID, "Settings…")?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    if let Some(version) = update {
+        let text = if updates::can_install() {
+            format!("Update to {version} and restart")
+        } else {
+            format!("Download lilimit {version}")
+        };
+        menu.append(&item(UPDATE_ID, &text)?)?;
+    }
     menu.append(&item(QUIT_ID, "Quit lilimit")?)?;
     Ok(menu)
 }
@@ -3932,8 +3983,21 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         SETTINGS_ID => {
             let _ = open_settings_window(app);
         }
+        UPDATE_ID => {
+            let app = app.clone();
+            if !updates::can_install() {
+                let _ = open_release_page();
+                return;
+            }
+            tauri::async_runtime::spawn(async move {
+                let status = updates::install(&app).await;
+                if status.has_failed() {
+                    let _ = open_settings_window(&app);
+                }
+            });
+        }
         QUIT_ID => {
-            flush_pending_window_position(app.state::<Arc<PendingWindowPosition>>().inner());
+            save_pending_window_position(app);
             app.exit(0);
         }
         _ => show_main_window(app),
@@ -3941,7 +4005,12 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
 }
 
 fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    let menu = build_tray_menu(app.handle(), &[], main_window_is_visible(app.handle()))?;
+    let menu = build_tray_menu(
+        app.handle(),
+        &[],
+        main_window_is_visible(app.handle()),
+        None,
+    )?;
 
     // macOS can show a text status item. GNOME support depends on the
     // shell/session: X11 and AppIndicator-capable setups are more predictable
@@ -3988,6 +4057,7 @@ fn round_window_corners(window: &WebviewWindow) {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -4018,6 +4088,9 @@ fn main() {
             notify::prepare();
             start_history_worker(app.handle().clone());
             start_refresh_loop(app.handle().clone());
+            updates::start(app.handle().clone(), || {
+                read_widget_settings().unwrap_or_default().check_updates
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -4041,6 +4114,10 @@ fn main() {
             refresh_usage,
             login_provider,
             open_provider_page,
+            open_release_page,
+            get_update_status,
+            check_for_update,
+            install_update,
             request_alert_permission,
             get_provider_auth_statuses,
             get_usage_snapshot,
